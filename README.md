@@ -1,12 +1,12 @@
 # pi-mistral-subscription
 
-[![gate](https://github.com/5omeOtherGuy/pi-mistral-subscription/actions/workflows/gate.yml/badge.svg?branch=main)](https://github.com/5omeOtherGuy/pi-mistral-subscription/actions/workflows/gate.yml)
+[![gate](https://github.com/EmmanuelARB/pi-mistral-subscription/actions/workflows/gate.yml/badge.svg?branch=main)](https://github.com/EmmanuelARB/pi-mistral-subscription/actions/workflows/gate.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A [Pi](https://github.com/earendil-works/pi) package that lets you use your Mistral subscription with Pi's built-in `mistral` provider.
 It adds browser sign-in through Mistral AI Studio to `/login`. Pi supplies the model catalog, streaming, and prompt caching. The extension filters a few catalog entries when you sign in.
 
-Install from `main` or a pinned [release tag](https://github.com/5omeOtherGuy/pi-mistral-subscription/releases). Changes land through reviewed pull requests with a passing gate.
+Install from `main` or a pinned [release tag](https://github.com/EmmanuelARB/pi-mistral-subscription/releases). Changes land through reviewed pull requests with a passing gate.
 
 ## Install
 
@@ -15,14 +15,14 @@ Use Pi 0.99.0 or newer and Node.js 22.19.0 or newer. See [Compatibility](#compat
 Install directly from this public GitHub repo:
 
 ```sh
-pi install https://github.com/5omeOtherGuy/pi-mistral-subscription
+pi install https://github.com/EmmanuelARB/pi-mistral-subscription
 ```
 
 This follows `main`, and `pi update --extensions` moves it to the latest merged change.
-To stay on a released version instead, pin a tag from the [releases page](https://github.com/5omeOtherGuy/pi-mistral-subscription/releases):
+To stay on a released version instead, pin a tag from the [releases page](https://github.com/EmmanuelARB/pi-mistral-subscription/releases):
 
 ```sh
-pi install git:github.com/5omeOtherGuy/pi-mistral-subscription@v0.3.0
+pi install git:github.com/EmmanuelARB/pi-mistral-subscription@v0.3.0
 ```
 
 `pi update` leaves a pinned install on its tag; run `pi install` again with a newer tag to upgrade.
@@ -31,13 +31,13 @@ Each release's notes list what changed.
 Or try it for one Pi run without adding it to settings. Run `/logout` before you end such a trial: without this package Pi cannot use the stored sign-in, and it then leaves `mistral` unavailable, even with `MISTRAL_API_KEY` set.
 
 ```sh
-pi -e https://github.com/5omeOtherGuy/pi-mistral-subscription --model mistral/mistral-medium-3.5
+pi -e https://github.com/EmmanuelARB/pi-mistral-subscription --model mistral/mistral-medium-3.5
 ```
 
 For local development from a checkout:
 
 ```sh
-git clone https://github.com/5omeOtherGuy/pi-mistral-subscription
+git clone https://github.com/EmmanuelARB/pi-mistral-subscription
 pi install ./pi-mistral-subscription
 ```
 
@@ -51,7 +51,7 @@ Start Pi and sign in:
 
 Choose **Sign in with an account**, then **Mistral**, and complete the browser sign-in with your Mistral Pro or higher account. Pi waits for the sign-in by itself, so you can open the link on any device.
 
-If you cancel browser sign-in, Pi stops waiting even when a request is still pending. A late response does not complete the cancelled sign-in. This behavior ships in [v0.2.1](https://github.com/5omeOtherGuy/pi-mistral-subscription/releases/tag/v0.2.1).
+If you cancel browser sign-in, Pi stops waiting even when a request is still pending. A late response does not complete the cancelled sign-in. This behavior ships in [v0.2.1](https://github.com/EmmanuelARB/pi-mistral-subscription/releases/tag/v0.2.1).
 
 After you sign in, select a model with `/model`. You can also select a model when you start Pi:
 
@@ -145,9 +145,9 @@ Useful references when Mistral changes things:
 
 ## Contributing, support and security
 
-- Bugs and feature requests: [open an issue](https://github.com/5omeOtherGuy/pi-mistral-subscription/issues/new/choose). Issues are triaged and pull requests reviewed within 7 days.
-- See the [contributor guide](https://github.com/5omeOtherGuy/pi-mistral-subscription/blob/main/CONTRIBUTING.md) for development checks and the verification skill. Everyone taking part follows the [Code of Conduct](https://github.com/5omeOtherGuy/pi-mistral-subscription/blob/main/CODE_OF_CONDUCT.md).
-- Vulnerabilities: report privately as described in [SECURITY.md](https://github.com/5omeOtherGuy/pi-mistral-subscription/blob/main/SECURITY.md).
+- Bugs and feature requests: [open an issue](https://github.com/EmmanuelARB/pi-mistral-subscription/issues/new/choose). Issues are triaged and pull requests reviewed within 7 days.
+- See the [contributor guide](https://github.com/EmmanuelARB/pi-mistral-subscription/blob/main/CONTRIBUTING.md) for development checks and the verification skill. Everyone taking part follows the [Code of Conduct](https://github.com/EmmanuelARB/pi-mistral-subscription/blob/main/CODE_OF_CONDUCT.md).
+- Vulnerabilities: report privately as described in [SECURITY.md](https://github.com/EmmanuelARB/pi-mistral-subscription/blob/main/SECURITY.md).
 
 ## Licence
 

@@ -113,7 +113,7 @@ function formatResetDate(resetAt: string | null): string {
   if (!resetAt) return "";
   const date = new Date(resetAt);
   if (Number.isNaN(date.getTime())) return "";
-  const formatted = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" }).format(date);
+  const formatted = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", timeZone: "UTC" }).format(date);
   return ` · resets ${formatted}`;
 }
 

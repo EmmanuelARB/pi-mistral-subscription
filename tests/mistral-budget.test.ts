@@ -97,6 +97,23 @@ test("formatBudgetLine reports an exhausted plan budget", () => {
   assert.equal(vibeBudgetLevel(budget), "exhausted");
 });
 
+test("reset dates do not depend on the host timezone", () => {
+  const previous = process.env.TZ;
+  process.env.TZ = "Pacific/Honolulu";
+  try {
+    const budget = {
+      plan: null,
+      payAsYouGoEnabled: null,
+      vibe: { used: 0.5, initial: 100, currency: "EUR", resetAt: "2026-12-01T00:00:00Z" },
+      api: null,
+    };
+    assert.equal(formatBudgetLine(budget), "Mistral plan: €50.00 of €100 left · resets 1 Dec");
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
+
 test("formatBudgetSummary lists the plan and both budgets", () => {
   const budget = {
     plan: "INDIVIDUAL",

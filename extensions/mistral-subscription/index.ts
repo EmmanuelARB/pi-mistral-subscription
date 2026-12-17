@@ -72,6 +72,10 @@ export default function mistralSubscriptionExtension(
   let discovered = cachedCatalog?.models ?? [];
   let euroPrices: Record<string, PriceSet> = cachedCatalog?.euroPrices ?? {};
   let catalogFetchedAt = cachedCatalog?.fetchedAt ?? 0;
+  // IDs supplied by Pi before this extension appends its discoveries. Keeping
+  // this separate from getAll() prevents our own models becoming "known" on
+  // the next refresh and disappearing from the new catalog.
+  let piCatalogIds = new Set<string>();
   // Keep the registry, not an event-derived boolean: its auth snapshot changes
   // on login/logout even when the selected model stays the same. The gate runs
   // at payload time and also rejects an explicit key that differs from the
@@ -96,7 +100,10 @@ export default function mistralSubscriptionExtension(
     streamSimple,
     oauth: {
       ...mistralOAuth,
-      modifyModels: (models: Model<Api>[]) => withDiscoveredModels(models, discovered),
+      modifyModels: (models: Model<Api>[]) => {
+        piCatalogIds = new Set(models.map((model) => model.id));
+        return withDiscoveredModels(models, discovered);
+      },
     },
   });
 
@@ -178,14 +185,25 @@ export default function mistralSubscriptionExtension(
       if (!signedIn || !ctx.modelRegistry.isUsingOAuth(signedIn)) return;
       const apiKey = await ctx.modelRegistry.getApiKeyForProvider(MISTRAL_PROVIDER_ID);
       if (!apiKey) return;
-      const knownIds = new Set(all.filter((model) => model.provider === MISTRAL_PROVIDER_ID).map((model) => model.id));
+      const knownIds = new Set(piCatalogIds);
+      if (knownIds.size === 0) {
+        // A context that has not composed OAuth models yet can still provide a
+        // useful fallback; exclude our own additions from that fallback.
+        const discoveredIds = new Set(discovered.map((model) => model.id));
+        for (const model of all) {
+          if (model.provider === MISTRAL_PROVIDER_ID && !discoveredIds.has(model.id)) knownIds.add(model.id);
+        }
+      }
+      const previousIds = new Set(discovered.map((model) => model.id));
       const catalog = await fetchMistralCatalog(fetchLike, apiKey, {
         knownIds,
         excludedIds: unavailableModelIds,
         now: now(),
       });
       if (!catalog) return;
-      const added = catalog.models.filter((model) => !knownIds.has(model.id)).map((model) => model.id);
+      const added = catalog.models
+        .filter((model) => !knownIds.has(model.id) && !previousIds.has(model.id))
+        .map((model) => model.id);
       discovered = catalog.models;
       euroPrices = catalog.euroPrices;
       catalogFetchedAt = catalog.fetchedAt;

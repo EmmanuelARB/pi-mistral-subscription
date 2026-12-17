@@ -258,18 +258,20 @@ test("turn_end clears the footer after logout without a model change", async () 
   assert.equal(captured.fetchCount.count, 2, "logout does not trigger another budget read");
 });
 
-test("PI_OFFLINE disables budget reads and explains the status command", async () => {
-  const clock = { at: 0 };
-  const captured = loadExtension(BUDGET_PAYLOAD, SUBSCRIPTION_PAYLOAD, clock);
-  const ctx = fakeContext(captured);
+test("PI_OFFLINE presence disables budget reads and explains the status command", async () => {
   const previousOffline = process.env.PI_OFFLINE;
-  process.env.PI_OFFLINE = "1";
   try {
-    await captured.handlers.get("session_start")?.({ reason: "new" }, ctx);
-    await captured.commands.get("mistral-subscription-status")?.handler("", ctx);
-    assert.equal(captured.fetchCount.count, 0);
-    assert.equal(captured.statuses.get("mistral-budget"), undefined);
-    assert.match(captured.notifications.at(-1)?.message ?? "", /PI_OFFLINE/);
+    for (const value of ["1", "0"]) {
+      const clock = { at: 0 };
+      const captured = loadExtension(BUDGET_PAYLOAD, SUBSCRIPTION_PAYLOAD, clock);
+      const ctx = fakeContext(captured);
+      process.env.PI_OFFLINE = value;
+      await captured.handlers.get("session_start")?.({ reason: "new" }, ctx);
+      await captured.commands.get("mistral-subscription-status")?.handler("", ctx);
+      assert.equal(captured.fetchCount.count, 0, `PI_OFFLINE=${value} must disable reads`);
+      assert.equal(captured.statuses.get("mistral-budget"), undefined);
+      assert.match(captured.notifications.at(-1)?.message ?? "", /PI_OFFLINE/);
+    }
   } finally {
     if (previousOffline === undefined) delete process.env.PI_OFFLINE;
     else process.env.PI_OFFLINE = previousOffline;

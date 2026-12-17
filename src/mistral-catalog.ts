@@ -309,7 +309,7 @@ function modelFromEntry(
     ...(entry.reasoning ? { thinkingLevelMap: thinkingLevelMap(entry.efforts, entry.reasoning) } : {}),
     input: entry.vision ? ["text", "image"] : ["text"],
     // The plan covers the tokens; these rates are the pay-as-you-go reference
-    // Pi's cost display uses, so they stay zero when Mistral publishes none.
+    // Pi's cost display uses. Zero means “not published”, not “free”.
     cost: {
       input: rates?.input ?? 0,
       output: rates?.output ?? 0,

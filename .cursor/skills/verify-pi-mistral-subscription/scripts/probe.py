@@ -21,6 +21,14 @@ MODELS = {
     "ministral-14b-2512": "off",
 }
 
+# Keep the direct control on the same plan-attribution path as the extension.
+# Without this metadata, Mistral counts the control as ordinary API usage.
+ATTRIBUTION_METADATA = {
+    "call_type": "main_call",
+    "call_source": "vibe_code",
+    "host_kind": "local",
+}
+
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, response, code, message, headers, new_url):
@@ -87,7 +95,14 @@ def direct_probe(key, model, prefix):
     messages = [{"role": "user", "content": prefix}]
     results = []
     for _ in range(2):
-        body = {"model": model, "messages": messages, "max_tokens": 24, "prompt_cache_key": cache_key, "stream": True}
+        body = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": 24,
+            "prompt_cache_key": cache_key,
+            "stream": True,
+            "metadata": dict(ATTRIBUTION_METADATA),
+        }
         if model in {"deepseek-v4-1-flash-1017", "zai-glm-5-3-flash", "mistral-small-latest"}:
             body["reasoning_effort"] = "low" if MODELS[model] == "low" else "none"
         request = urllib.request.Request(

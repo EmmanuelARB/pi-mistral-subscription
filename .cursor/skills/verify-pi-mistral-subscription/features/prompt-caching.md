@@ -18,7 +18,7 @@ For misses with stable inputs, run the direct control only for the affected appr
 python "$probe" --repo "$PWD" --mode direct deepseek-v4-1-flash-1017
 ```
 
-The control uses the same subscription credential and the streamed Chat Completions endpoint Pi calls. Its fresh synthetic prefix, stable cache key and affinity header follow the same design. It bypasses Pi and the extension. Provider-side misses in both paths localize the observed behavior upstream of Pi's usage parser. A direct hit with a Pi miss warrants comparing the actual wire fields and repeatability before assigning blame. Do not save bearer headers or full live requests.
+The control uses the same subscription credential and the streamed Chat Completions endpoint Pi calls. Its fresh synthetic prefix, stable cache key and affinity header follow the same design. It also sends the same plan-attribution metadata as the extension, so the control does not silently fall back to ordinary API billing. It bypasses Pi and the extension's serialization and stream parsing. Provider-side misses in both paths localize the observed behavior upstream of Pi's usage parser. A direct hit with a Pi miss warrants comparing the actual wire fields and repeatability before assigning blame. Do not save bearer headers or full live requests.
 
 ## Limits
 

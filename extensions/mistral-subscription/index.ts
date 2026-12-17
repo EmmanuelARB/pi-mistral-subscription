@@ -86,6 +86,7 @@ export default function mistralSubscriptionExtension(
   let euroPrices: Record<string, PriceSet> = cachedCatalog?.euroPrices ?? {};
   let catalogFetchedAt = cachedCatalog?.fetchedAt ?? 0;
   let catalogRetryAt = 0;
+  let catalogInFlight: Promise<void> | null = null;
   const CATALOG_RETRY_MS = 5 * 60 * 1000;
   // IDs supplied by Pi before this extension appends its discoveries. Keeping
   // this separate from getAll() prevents our own models becoming "known" on
@@ -210,7 +211,16 @@ export default function mistralSubscriptionExtension(
    * API-key setup never reaches this path, and `PI_OFFLINE` keeps it local.
    * A catalog problem never interrupts a session.
    */
-  async function refreshCatalog(ctx: ExtensionContext) {
+  function refreshCatalog(ctx: ExtensionContext): Promise<void> {
+    if (catalogInFlight) return catalogInFlight;
+    const promise = refreshCatalogInternal(ctx).finally(() => {
+      if (catalogInFlight === promise) catalogInFlight = null;
+    });
+    catalogInFlight = promise;
+    return promise;
+  }
+
+  async function refreshCatalogInternal(ctx: ExtensionContext) {
     try {
       if (process.env.PI_OFFLINE !== undefined) return;
       if (isFetchFresh(catalogFetchedAt, now()) || now() < catalogRetryAt) return;

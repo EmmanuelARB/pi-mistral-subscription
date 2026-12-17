@@ -337,3 +337,35 @@ test("session_start does not wait for catalog network", async () => {
     { autoFlush: false },
   );
 });
+
+test("concurrent events share one in-flight catalog refresh", async () => {
+  const cache: CatalogCache = { version: 1, fetchedAt: 1, models: [], euroPrices: {} };
+  const resolvers: (() => void)[] = [];
+  const fetchLike: FetchLike = (url) => {
+    if (url === MISTRAL_MODELS_URL) {
+      return new Promise<Response>((resolve) => {
+        resolvers.push(() => resolve(Response.json({ data: [apiEntry("shared-model")] })));
+      });
+    }
+    return Promise.resolve(new Response("not found", { status: 404 }));
+  };
+  await withHarness(
+    cache,
+    fetchLike,
+    async ({ handlers, ctx, flush }) => {
+      const sessionStart = handlers.get("session_start");
+      const modelSelect = handlers.get("model_select");
+      const turnEnd = handlers.get("turn_end");
+      assert.ok(sessionStart);
+      assert.ok(modelSelect);
+      assert.ok(turnEnd);
+      await Promise.all([sessionStart({}, ctx), modelSelect({ model: ctx.model }, ctx), turnEnd({}, ctx)]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const requestCount = resolvers.length;
+      for (const release of resolvers) release();
+      await flush();
+      assert.equal(requestCount, 1, "all events join the same catalog request");
+    },
+    { autoFlush: false },
+  );
+});

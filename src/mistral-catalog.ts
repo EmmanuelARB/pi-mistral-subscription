@@ -96,6 +96,7 @@ export function parseCatalogEntry(value: unknown): CatalogEntry | null {
   if (typeof id !== "string" || id.length === 0) return null;
   const capabilities = isRecord(value.capabilities) ? value.capabilities : {};
   const name = typeof value.name === "string" && value.name.length > 0 ? value.name : id;
+  const contextWindow = value.max_context_length;
   return {
     id,
     name,
@@ -104,7 +105,7 @@ export function parseCatalogEntry(value: unknown): CatalogEntry | null {
     vision: capabilities.vision === true,
     reasoning: capabilities.reasoning === true,
     aliases: stringArray(value.aliases),
-    contextWindow: finiteNumber(value.max_context_length),
+    contextWindow: positiveInteger(contextWindow) ? contextWindow : null,
     efforts: stringArray(value.reasoning_efforts),
     deprecated:
       value.deprecation === true || (typeof value.deprecation === "string" && value.deprecation.trim().length > 0),
@@ -279,8 +280,13 @@ async function readDocsPage(fetchLike: FetchLike, entry: CatalogEntry, index: Pr
   return { page: null, failed };
 }
 
-function modelFromEntry(entry: CatalogEntry, page: DocsModelPage | null): DiscoveredModel {
+function modelFromEntry(entry: CatalogEntry, page: DocsModelPage | null): DiscoveredModel | null {
   const rates = page?.usd;
+  const contextWindow = entry.contextWindow;
+  // Pi requires both limits. Never invent a context window when the API omits
+  // it, and never let a documentation output cap exceed the API context.
+  if (contextWindow === null) return null;
+  const maxTokens = Math.min(page?.maxTokens ?? DEFAULT_MAX_TOKENS, contextWindow);
   return {
     id: entry.id,
     name: entry.name,
@@ -298,8 +304,8 @@ function modelFromEntry(entry: CatalogEntry, page: DocsModelPage | null): Discov
       cacheRead: rates?.cacheRead ?? 0,
       cacheWrite: 0,
     },
-    contextWindow: entry.contextWindow ?? DEFAULT_MAX_TOKENS,
-    maxTokens: page?.maxTokens ?? Math.min(entry.contextWindow ?? DEFAULT_MAX_TOKENS, DEFAULT_MAX_TOKENS),
+    contextWindow,
+    maxTokens,
   };
 }
 
@@ -351,9 +357,14 @@ export async function fetchMistralCatalog(
   // defaults and do not set `failed`.
   if ([...chosen.values()].some(({ failed }) => failed)) return null;
 
-  const models = [...chosen.values()].map(({ entry, page }) => modelFromEntry(entry, page));
+  const models = [...chosen.values()]
+    .map(({ entry, page }) => modelFromEntry(entry, page))
+    .filter((model): model is DiscoveredModel => model !== null);
+  if (chosen.size > 0 && models.length === 0) return null;
   const euroPrices: Record<string, PriceSet> = {};
+  const modelIds = new Set(models.map((model) => model.id));
   for (const [id, { entry, page }] of chosen) {
+    if (!modelIds.has(id)) continue;
     const eur = page?.eur ?? index.get(id)?.eur ?? index.get(entry.id)?.eur ?? null;
     if (eur) euroPrices[id] = eur;
   }
@@ -540,11 +551,13 @@ export function readCatalogCache(agentDir: string): CatalogCache | null {
 
 /** Write the cache atomically; a failure is not worth interrupting a session. */
 export function writeCatalogCache(agentDir: string, cache: CatalogCache): void {
+  const validated = parseCache(cache);
+  if (!validated) return;
   const path = cachePath(agentDir);
   try {
     mkdirSync(dirname(path), { recursive: true });
     const temporary = `${path}.${process.pid}.tmp`;
-    writeFileSync(temporary, JSON.stringify(cache, null, 2));
+    writeFileSync(temporary, JSON.stringify(validated, null, 2));
     renameSync(temporary, path);
   } catch {
     // The in-memory catalog still works for this session.

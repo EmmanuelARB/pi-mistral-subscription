@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -9,6 +9,7 @@ import { type ExtensionAPI, ModelRuntime } from "@earendil-works/pi-coding-agent
 
 import mistralSubscriptionExtension from "../extensions/mistral-subscription/index.ts";
 import {
+  CATALOG_CACHE_FILE,
   type CatalogCache,
   DEFAULT_MAX_TOKENS,
   type DiscoveredModel,
@@ -151,6 +152,9 @@ test("a catalog entry is read defensively", () => {
   assert.equal(entry.chat, false, "a missing capabilities object is not a chat model");
   assert.deepEqual(entry.efforts, []);
   assert.equal(entry.contextWindow, null);
+  assert.equal(parseCatalogEntry(apiEntry({ id: "zero-context", max_context_length: 0 }))?.contextWindow, null);
+  assert.equal(parseCatalogEntry(apiEntry({ id: "negative-context", max_context_length: -1 }))?.contextWindow, null);
+  assert.equal(parseCatalogEntry(apiEntry({ id: "fractional-context", max_context_length: 1.5 }))?.contextWindow, null);
   assert.equal(entry.name, "weird-model");
   assert.equal(parseCatalogEntry(apiEntry({ id: "false-deprecation", deprecation: false }))?.deprecated, false);
   assert.equal(parseCatalogEntry(apiEntry({ id: "empty-deprecation", deprecation: "" }))?.deprecated, false);
@@ -516,6 +520,61 @@ const model = (id: string): Model<Api> =>
     contextWindow: 1_000,
     maxTokens: 100,
   }) as Model<Api>;
+
+test("documentation output caps are clamped and the result round-trips", async () => {
+  const id = "limited-model";
+  const page = `# Limited\n- **API model IDs:** \`${id}\`\n- **Max output tokens:** 256K tokens\n`;
+  const fetchLike = stubFetch({
+    [MISTRAL_MODELS_URL]: JSON.stringify({ data: [apiEntry({ id, max_context_length: 1024 })] }),
+    [MISTRAL_DOCS_PRICING_URL]: pricingIndexMarkdown,
+    [MISTRAL_DOCS_MODEL_URL(id)]: page,
+  });
+  const cache = await fetchMistralCatalog(fetchLike, KEY, { knownIds: new Set(), now: NOW });
+  assert.ok(cache);
+  assert.equal(cache.models[0].contextWindow, 1024);
+  assert.equal(cache.models[0].maxTokens, 1024);
+
+  const dir = await mkdtemp(join(tmpdir(), "pi-mistral-limits-"));
+  try {
+    writeCatalogCache(dir, cache);
+    assert.deepEqual(readCatalogCache(dir), cache);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("models without a valid API context are skipped without invalid cache writes", async () => {
+  const fetchLike = stubFetch({
+    [MISTRAL_MODELS_URL]: JSON.stringify({
+      data: [
+        apiEntry({ id: "valid-context", max_context_length: 1000 }),
+        apiEntry({ id: "missing-context", max_context_length: null }),
+      ],
+    }),
+  });
+  const cache = await fetchMistralCatalog(fetchLike, KEY, { knownIds: new Set(), now: NOW });
+  assert.ok(cache);
+  assert.deepEqual(
+    cache.models.map((model) => model.id),
+    ["valid-context"],
+  );
+
+  const onlyInvalid = stubFetch({
+    [MISTRAL_MODELS_URL]: JSON.stringify({ data: [apiEntry({ id: "missing-context", max_context_length: null })] }),
+  });
+  assert.equal(await fetchMistralCatalog(onlyInvalid, KEY, { knownIds: new Set(), now: NOW }), null);
+});
+
+test("cache writes reject invalid models before creating a file", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-mistral-invalid-write-"));
+  try {
+    const invalid = { ...discovered("invalid"), maxTokens: 1001 };
+    writeCatalogCache(dir, { version: 1, fetchedAt: NOW, models: [invalid], euroPrices: {} });
+    await assert.rejects(readFile(join(dir, CATALOG_CACHE_FILE), "utf8"), /ENOENT/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("discovered models are appended, never substituting or resurrecting", () => {
   const catalog = [model("mistral-large-4"), model("mistral-medium-latest")];

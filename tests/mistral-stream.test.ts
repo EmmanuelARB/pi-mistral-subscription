@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,10 +11,6 @@ import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-age
 
 import mistralSubscriptionExtension from "../extensions/mistral-subscription/index.ts";
 import { MISTRAL_PROVIDER_ID, MISTRAL_SUBSCRIPTION_PROVIDER_ID, MODELS } from "../src/models.ts";
-
-// Tests always point the catalog cache at a non-existent directory: no test may
-// read the developer's real discovery cache.
-const TEST_AGENT_DIR = join(tmpdir(), "pi-mistral-test-agent");
 
 async function requestPayload(id: string, options?: SimpleStreamOptions): Promise<Record<string, unknown>> {
   let payload: Record<string, unknown> | undefined;
@@ -120,24 +117,34 @@ test("non-reasoning models omit reasoning parameters", async () => {
   assert.equal(large.prompt_mode, undefined);
 });
 
-test("extension delegates to Pi's native streaming implementation", () => {
-  const registrations = new Map<string, ProviderConfig>();
-  mistralSubscriptionExtension(
-    {
-      registerProvider: (id: string, config: ProviderConfig) => registrations.set(id, config),
-      registerCommand: () => {},
-      on: () => {},
-    } as unknown as ExtensionAPI,
-    { agentDir: TEST_AGENT_DIR },
-  );
-  const builtIn = registrations.get(MISTRAL_PROVIDER_ID);
-  const deprecated = registrations.get(MISTRAL_SUBSCRIPTION_PROVIDER_ID);
-  assert.ok(builtIn?.oauth);
-  assert.equal(builtIn.models, undefined, "the built-in provider keeps Pi's models");
-  assert.equal(builtIn.api, "mistral-conversations");
-  assert.equal(typeof builtIn.streamSimple, "function", "streaming goes through the extension transport");
-  assert.ok(deprecated);
-  assert.equal(deprecated.api, "mistral-conversations");
-  assert.equal(typeof deprecated.streamSimple, "function", "streaming goes through the extension transport");
-  assert.ok(deprecated.models?.some((model) => model.id === "mistral-large-4"));
+test("extension delegates to Pi's native streaming implementation", async () => {
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-mistral-stream-"));
+  try {
+    const registrations = new Map<string, ProviderConfig>();
+    mistralSubscriptionExtension(
+      {
+        registerProvider: (id: string, config: ProviderConfig) => registrations.set(id, config),
+        registerCommand: () => {},
+        on: () => {},
+      } as unknown as ExtensionAPI,
+      {
+        agentDir,
+        fetch: async () => {
+          throw new Error("unexpected network request");
+        },
+      },
+    );
+    const builtIn = registrations.get(MISTRAL_PROVIDER_ID);
+    const deprecated = registrations.get(MISTRAL_SUBSCRIPTION_PROVIDER_ID);
+    assert.ok(builtIn?.oauth);
+    assert.equal(builtIn.models, undefined, "the built-in provider keeps Pi's models");
+    assert.equal(builtIn.api, "mistral-conversations");
+    assert.equal(typeof builtIn.streamSimple, "function", "streaming goes through the extension transport");
+    assert.ok(deprecated);
+    assert.equal(deprecated.api, "mistral-conversations");
+    assert.equal(typeof deprecated.streamSimple, "function", "streaming goes through the extension transport");
+    assert.ok(deprecated.models?.some((model) => model.id === "mistral-large-4"));
+  } finally {
+    await rm(agentDir, { recursive: true, force: true });
+  }
 });

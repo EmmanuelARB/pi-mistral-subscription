@@ -33,7 +33,12 @@ async function withRuntime<T>(
           registerCommand: () => {},
           on: () => {},
         } as unknown as ExtensionAPI,
-        { agentDir: dir },
+        {
+          agentDir: dir,
+          fetch: async () => {
+            throw new Error("unexpected network request");
+          },
+        },
       );
     }
     await runtime.refresh({ allowNetwork: false });

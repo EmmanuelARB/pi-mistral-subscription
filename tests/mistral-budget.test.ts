@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { afterEach, beforeEach, test } from "node:test";
 
 import type { ExtensionAPI, ExtensionContext, ProviderConfig } from "@earendil-works/pi-coding-agent";
 
@@ -15,9 +16,15 @@ import {
 } from "../src/mistral-budget.ts";
 import { MISTRAL_PROVIDER_ID } from "../src/models.ts";
 
-// Tests always point the catalog cache at a non-existent directory: no test may
-// read the developer's real discovery cache.
-const TEST_AGENT_DIR = join(tmpdir(), "pi-mistral-test-agent");
+let TEST_AGENT_DIR = "";
+
+beforeEach(() => {
+  TEST_AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-mistral-budget-"));
+});
+
+afterEach(() => {
+  rmSync(TEST_AGENT_DIR, { recursive: true, force: true });
+});
 
 function jsonResponse(payload: unknown): Response {
   return Response.json(payload, { status: 200 });
@@ -202,6 +209,7 @@ function fakeContext(
     hasUI: true,
     model: { provider, id: "mistral-large-4" },
     modelRegistry: {
+      getAll: () => [],
       isUsingOAuth: (model: { provider?: string }) => model?.provider === MISTRAL_PROVIDER_ID && isSignedIn(),
       getApiKeyForProvider: async () => "test-key",
       find: () => undefined,

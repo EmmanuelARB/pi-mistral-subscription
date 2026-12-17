@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { afterEach, beforeEach, test } from "node:test";
 
 import { type Model, normalizeContext, type SimpleStreamOptions } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ProviderConfig } from "@earendil-works/pi-coding-agent";
@@ -11,9 +12,17 @@ import mistralSubscriptionExtension from "../extensions/mistral-subscription/ind
 import { mistralTransport } from "../src/mistral-transport.ts";
 import { MISTRAL_PROVIDER_ID, MISTRAL_SUBSCRIPTION_PROVIDER_ID, MODELS } from "../src/models.ts";
 
-// Tests always point the catalog cache at a non-existent directory: no test may
-// read the developer's real discovery cache.
-const TEST_AGENT_DIR = join(tmpdir(), "pi-mistral-test-agent");
+let TEST_AGENT_DIR = "";
+let fetchCalls: string[] = [];
+
+beforeEach(() => {
+  TEST_AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-mistral-transport-"));
+  fetchCalls = [];
+});
+
+afterEach(() => {
+  rmSync(TEST_AGENT_DIR, { recursive: true, force: true });
+});
 
 const ATTRIBUTION_METADATA = { call_type: "main_call", call_source: "vibe_code", host_kind: "local" };
 
@@ -79,10 +88,15 @@ function registerExtension(): {
         handlers.set(event, async (event, ctx) => {
           await handler(event, ctx);
           await flush();
+          assert.deepEqual(fetchCalls, [], "extension events must not reach the network in this harness");
         }),
     } as unknown as ExtensionAPI,
     {
       agentDir: TEST_AGENT_DIR,
+      fetch: async (url) => {
+        fetchCalls.push(url);
+        throw new Error(`unexpected network request: ${url}`);
+      },
       schedule: (task) => {
         const promise = Promise.resolve().then(task);
         pending.push(promise);
@@ -98,6 +112,7 @@ function fakeContext(signedIn: boolean | (() => boolean), provider = MISTRAL_PRO
   return {
     model: { provider, id: "mistral-medium-3.5" },
     modelRegistry: {
+      getAll: () => [],
       isUsingOAuth: isSignedIn,
       getApiKeyForProvider: async () => "placeholder-test-key",
     },

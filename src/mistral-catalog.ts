@@ -106,7 +106,8 @@ export function parseCatalogEntry(value: unknown): CatalogEntry | null {
     aliases: stringArray(value.aliases),
     contextWindow: finiteNumber(value.max_context_length),
     efforts: stringArray(value.reasoning_efforts),
-    deprecated: value.deprecation !== null && value.deprecation !== undefined,
+    deprecated:
+      value.deprecation === true || (typeof value.deprecation === "string" && value.deprecation.trim().length > 0),
   };
 }
 
@@ -270,8 +271,10 @@ async function readDocsPage(fetchLike: FetchLike, entry: CatalogEntry, index: Pr
       continue;
     }
     const page = parseDocsModelPage(result.text);
-    // Only trust a page that lists this exact API model ID.
+    // Only trust a page that lists this exact API model ID. A successful HTTP
+    // response with another shape is an invalid read, not a missing document.
     if (page.ids.some((id) => id === entry.id)) return { page, failed: false };
+    failed = true;
   }
   return { page: null, failed };
 }
@@ -319,9 +322,12 @@ export async function fetchMistralCatalog(
   const payload = parseJson(catalogResult.text);
   if (!isRecord(payload) || !Array.isArray(payload.data)) return null;
 
+  if (payload.data.length === 0) return null;
   const entries = payload.data.map(parseCatalogEntry).filter((entry): entry is CatalogEntry => entry !== null);
+  const chatEntries = entries.filter((entry) => entry.chat);
+  if (chatEntries.length === 0) return null;
   const excluded = options.excludedIds ?? new Set<string>();
-  const wanted = aliasGroups(entries.filter((entry) => entry.chat && !entry.deprecated))
+  const wanted = aliasGroups(chatEntries.filter((entry) => !entry.deprecated))
     .filter((group) => group.members.length > 0)
     .filter((group) => ![...group.names].some((name) => options.knownIds.has(name) || excluded.has(name)))
     .map((group) => group.members);

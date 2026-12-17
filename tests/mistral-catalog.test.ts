@@ -152,6 +152,9 @@ test("a catalog entry is read defensively", () => {
   assert.deepEqual(entry.efforts, []);
   assert.equal(entry.contextWindow, null);
   assert.equal(entry.name, "weird-model");
+  assert.equal(parseCatalogEntry(apiEntry({ id: "false-deprecation", deprecation: false }))?.deprecated, false);
+  assert.equal(parseCatalogEntry(apiEntry({ id: "empty-deprecation", deprecation: "" }))?.deprecated, false);
+  assert.equal(parseCatalogEntry(apiEntry({ id: "dated-deprecation", deprecation: "2026-01-01" }))?.deprecated, true);
 });
 
 test("a docs page yields its API IDs, output cap and both currencies", () => {
@@ -254,7 +257,7 @@ test("an undocumented model is added with the conservative defaults", async () =
   assert.deepEqual(cache.euroPrices, {});
 });
 
-test("a docs page that does not list the API ID is not trusted", async () => {
+test("an incompatible docs page rejects the refresh instead of being trusted", async () => {
   const fetchLike = stubFetch({
     [MISTRAL_MODELS_URL]: JSON.stringify({
       object: "list",
@@ -266,10 +269,7 @@ test("a docs page that does not list the API ID is not trusted", async () => {
   });
   const cache = await fetchMistralCatalog(fetchLike, KEY, { knownIds: new Set(), now: NOW });
 
-  assert.ok(cache);
-  assert.equal(cache.models[0].maxTokens, DEFAULT_MAX_TOKENS);
-  assert.equal(cache.models[0].cost.input, 0);
-  assert.deepEqual(cache.euroPrices, {});
+  assert.equal(cache, null);
 });
 
 test("a failing catalog read keeps the caller's catalog", async () => {
@@ -283,6 +283,18 @@ test("a failing catalog read keeps the caller's catalog", async () => {
   assert.equal(await fetchMistralCatalog(throwing, KEY, { knownIds: new Set(), now: NOW }), null);
 });
 
+test("empty and schema-incompatible catalog responses reject the refresh", async () => {
+  const responses = [
+    { data: [] },
+    { data: [{ id: "schema-change", capabilities: { completion_chat: "yes" } }] },
+    { data: [apiEntry({ id: "embedding-only", capabilities: { completion_chat: false } })] },
+  ];
+  for (const response of responses) {
+    const fetchLike = stubFetch({ [MISTRAL_MODELS_URL]: JSON.stringify(response) });
+    assert.equal(await fetchMistralCatalog(fetchLike, KEY, { knownIds: new Set(), now: NOW }), null);
+  }
+});
+
 test("transient documentation failures reject the refresh", async () => {
   const catalog = JSON.stringify({ data: [apiEntry({ id: "mystery-model" })] });
   const cases: Record<string, Route>[] = [
@@ -294,6 +306,11 @@ test("transient documentation failures reject the refresh", async () => {
       [MISTRAL_MODELS_URL]: catalog,
       [MISTRAL_DOCS_PRICING_URL]: pricingIndexMarkdown,
       [MISTRAL_DOCS_MODEL_URL("mystery-model")]: { status: 503 },
+    },
+    {
+      [MISTRAL_MODELS_URL]: catalog,
+      [MISTRAL_DOCS_PRICING_URL]: pricingIndexMarkdown,
+      [MISTRAL_DOCS_MODEL_URL("mystery-model")]: "<html>not a model page</html>",
     },
   ];
   for (const routes of cases) {

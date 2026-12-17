@@ -187,6 +187,24 @@ test("session_start fetches nothing without a sign-in and clears the footer", as
   assert.equal(captured.statuses.get("mistral-budget"), undefined);
 });
 
+test("PI_OFFLINE disables budget reads and explains the status command", async () => {
+  const clock = { at: 0 };
+  const captured = loadExtension(BUDGET_PAYLOAD, SUBSCRIPTION_PAYLOAD, clock);
+  const ctx = fakeContext(captured);
+  const previousOffline = process.env.PI_OFFLINE;
+  process.env.PI_OFFLINE = "1";
+  try {
+    await captured.handlers.get("session_start")?.({ reason: "new" }, ctx);
+    await captured.commands.get("mistral-subscription-status")?.handler("", ctx);
+    assert.equal(captured.fetchCount.count, 0);
+    assert.equal(captured.statuses.get("mistral-budget"), undefined);
+    assert.match(captured.notifications.at(-1)?.message ?? "", /PI_OFFLINE/);
+  } finally {
+    if (previousOffline === undefined) delete process.env.PI_OFFLINE;
+    else process.env.PI_OFFLINE = previousOffline;
+  }
+});
+
 test("an exhausted plan budget notifies once per session", async () => {
   const clock = { at: 0 };
   const exhausted = {

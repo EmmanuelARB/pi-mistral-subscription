@@ -138,7 +138,7 @@ export default function mistralSubscriptionExtension(
 
   async function readBudget(ctx: ExtensionContext, { force = false } = {}): Promise<MistralBudget | null> {
     // Print and JSON modes have nowhere to show a status, and slash commands need UI anyway.
-    if (!ctx.hasUI || !onSubscription(ctx.model, ctx)) return null;
+    if (process.env.PI_OFFLINE !== undefined || !ctx.hasUI || !onSubscription(ctx.model, ctx)) return null;
     if (!force && budgetCache && now() - budgetCache.at < BUDGET_CACHE_TTL_MS) return budgetCache.budget;
     // The deprecated provider stores its sign-in under its own id.
     const keyProvider =
@@ -245,6 +245,10 @@ export default function mistralSubscriptionExtension(
       rememberContext(ctx);
       if (!onSubscription(ctx.model, ctx)) {
         ctx.ui.notify("No Mistral sign-in is active. Run /login and choose Mistral to use your plan.", "info");
+        return;
+      }
+      if (process.env.PI_OFFLINE !== undefined) {
+        ctx.ui.notify("Mistral budget reads are disabled while PI_OFFLINE is set.", "info");
         return;
       }
       const budget = await readBudget(ctx, { force: true });

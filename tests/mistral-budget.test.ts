@@ -176,12 +176,17 @@ function loadExtension(budget: unknown, subscription: unknown, clock: { at: numb
   return captured;
 }
 
-function fakeContext(captured: Captured, provider = MISTRAL_PROVIDER_ID): ExtensionContext {
+function fakeContext(
+  captured: Captured,
+  provider = MISTRAL_PROVIDER_ID,
+  signedIn: boolean | (() => boolean) = true,
+): ExtensionContext {
+  const isSignedIn = typeof signedIn === "function" ? signedIn : () => signedIn;
   return {
     hasUI: true,
     model: { provider, id: "mistral-large-4" },
     modelRegistry: {
-      isUsingOAuth: (model: { provider?: string }) => model?.provider === MISTRAL_PROVIDER_ID,
+      isUsingOAuth: (model: { provider?: string }) => model?.provider === MISTRAL_PROVIDER_ID && isSignedIn(),
       getApiKeyForProvider: async () => "test-key",
       find: () => undefined,
     },
@@ -213,6 +218,20 @@ test("session_start fetches nothing without a sign-in and clears the footer", as
   await captured.handlers.get("model_select")?.({ model: ctx.model }, ctx);
   assert.equal(captured.fetchCount.count, 0);
   assert.equal(captured.statuses.get("mistral-budget"), undefined);
+});
+
+test("turn_end clears the footer after logout without a model change", async () => {
+  const clock = { at: 0 };
+  const captured = loadExtension(BUDGET_PAYLOAD, SUBSCRIPTION_PAYLOAD, clock);
+  let signedIn = true;
+  const ctx = fakeContext(captured, MISTRAL_PROVIDER_ID, () => signedIn);
+  await captured.handlers.get("session_start")?.({ reason: "new" }, ctx);
+  assert.ok(captured.statuses.get("mistral-budget"));
+
+  signedIn = false;
+  await captured.handlers.get("turn_end")?.({}, ctx);
+  assert.equal(captured.statuses.get("mistral-budget"), undefined);
+  assert.equal(captured.fetchCount.count, 2, "logout does not trigger another budget read");
 });
 
 test("PI_OFFLINE disables budget reads and explains the status command", async () => {

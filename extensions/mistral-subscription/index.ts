@@ -153,6 +153,10 @@ export default function mistralSubscriptionExtension(
   }
 
   async function showBudgetStatus(ctx: ExtensionContext, { force = false } = {}) {
+    if (!onSubscription(ctx.model, ctx)) {
+      if (ctx.hasUI) ctx.ui.setStatus(BUDGET_STATUS_KEY, undefined);
+      return;
+    }
     const budget = await readBudget(ctx, { force });
     if (!budget) return;
     const line = formatBudgetLine(budget);

@@ -20,7 +20,6 @@ export const CATALOG_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 // Pi requires a max output size; Mistral documents one per model but only on the
 // docs page, so an undocumented model gets a conservative cap.
 export const DEFAULT_MAX_TOKENS = 32_768;
-const MAX_DOCS_FETCHES = 40;
 const DOCS_CONCURRENCY = 4;
 const REQUEST_TIMEOUT_MS = 8_000;
 
@@ -333,7 +332,7 @@ export async function fetchMistralCatalog(
   const index = indexResult.text === null ? new Map<string, PricingEntry>() : parsePricingIndex(indexResult.text);
 
   const chosen = new Map<string, { entry: CatalogEntry; page: DocsModelPage | null; failed: boolean }>();
-  const queue = wanted.slice(0, MAX_DOCS_FETCHES);
+  const queue = wanted;
   const workers = Array.from({ length: Math.min(DOCS_CONCURRENCY, queue.length) }, async () => {
     for (let group = queue.shift(); group; group = queue.shift()) {
       const picked = await pickRepresentative(fetchLike, group, index);

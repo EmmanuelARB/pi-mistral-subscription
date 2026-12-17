@@ -302,6 +302,18 @@ test("transient documentation failures reject the refresh", async () => {
   }
 });
 
+test("all catalog groups are refreshed beyond the old batch limit", async () => {
+  const ids = Array.from({ length: 41 }, (_, index) => `model-${index}`);
+  const entries = ids.map((id) => apiEntry({ id }));
+  const fetchLike = stubFetch({ [MISTRAL_MODELS_URL]: JSON.stringify({ data: entries }) });
+  const cache = await fetchMistralCatalog(fetchLike, KEY, { knownIds: new Set(), now: NOW });
+
+  assert.ok(cache);
+  assert.equal(cache.models.length, 41);
+  assert.deepEqual(new Set(cache.models.map((model) => model.id)), new Set(ids));
+  assert.equal(fetchLike.calls.filter((url) => url.includes("/llms/models/")).length, 41);
+});
+
 test("an empty delta is a successful read", async () => {
   const fetchLike = stubFetch({
     [MISTRAL_MODELS_URL]: JSON.stringify({ object: "list", data: [apiEntry({ id: "mistral-small-latest" })] }),

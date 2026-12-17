@@ -134,7 +134,7 @@ export function formatBudgetLine(budget: MistralBudget): string | null {
 export function formatBudgetSummary(budget: MistralBudget): string | null {
   const lines: string[] = [];
   if (budget.plan) {
-    const payg = budget.payAsYouGoEnabled === false ? " · pay-as-you-go off" : "";
+    const payg = budget.payAsYouGoEnabled === null ? "" : ` · pay-as-you-go ${budget.payAsYouGoEnabled ? "on" : "off"}`;
     lines.push(`Mistral plan: ${budget.plan}${payg}`);
   }
   if (budget.vibe) {

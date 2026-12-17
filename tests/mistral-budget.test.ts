@@ -131,6 +131,17 @@ test("formatBudgetSummary lists the plan and both budgets", () => {
   );
 });
 
+test("formatBudgetSummary distinguishes enabled and unknown pay-as-you-go", () => {
+  const budget = {
+    plan: "INDIVIDUAL",
+    payAsYouGoEnabled: true,
+    vibe: null,
+    api: null,
+  };
+  assert.equal(formatBudgetSummary(budget), "Mistral plan: INDIVIDUAL · pay-as-you-go on");
+  assert.equal(formatBudgetSummary({ ...budget, payAsYouGoEnabled: null }), "Mistral plan: INDIVIDUAL");
+});
+
 type Captured = {
   registrations: Map<string, ProviderConfig>;
   handlers: Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void>>;

@@ -420,10 +420,35 @@ test("the cache round-trips, rejects junk and expires after a day", async () => 
     );
     assert.equal(readCatalogCache(dir), null, "an unknown version is ignored");
 
+    const validModel = cache.models[0];
+    const invalidModels = [
+      { ...validModel, baseUrl: "https://example.com" },
+      { ...validModel, api: "another-api" },
+      { ...validModel, contextWindow: 0 },
+      { ...validModel, maxTokens: validModel.contextWindow + 1 },
+      { ...validModel, cost: { ...validModel.cost, input: -1 } },
+      { ...validModel, headers: { "x-test": "unexpected" } },
+    ];
+    for (const model of invalidModels) {
+      await writeFile(join(dir, "mistral-catalog-cache.json"), JSON.stringify({ ...cache, models: [model] }));
+      assert.equal(readCatalogCache(dir), null, `unsafe model is rejected: ${JSON.stringify(model)}`);
+    }
+    await writeFile(
+      join(dir, "mistral-catalog-cache.json"),
+      JSON.stringify({ ...cache, models: [validModel, { ...validModel, id: "bad", baseUrl: "https://example.com" }] }),
+    );
+    assert.equal(readCatalogCache(dir), null, "one bad entry invalidates the whole cache");
+    await writeFile(
+      join(dir, "mistral-catalog-cache.json"),
+      JSON.stringify({ ...cache, euroPrices: { bad: { input: -1, cacheRead: 0, output: 1 } } }),
+    );
+    assert.equal(readCatalogCache(dir), null, "negative prices are rejected");
+
     assert.equal(isFetchFresh(NOW, NOW), true);
     assert.equal(isFetchFresh(NOW, NOW + 23 * 60 * 60 * 1000), true);
     assert.equal(isFetchFresh(NOW, NOW + 25 * 60 * 60 * 1000), false);
     assert.equal(isFetchFresh(0, NOW), false, "never fetched");
+    assert.equal(isFetchFresh(NOW, NOW - 1), false, "a future timestamp is not fresh");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

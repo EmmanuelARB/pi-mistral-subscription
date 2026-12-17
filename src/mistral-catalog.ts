@@ -434,35 +434,94 @@ export function defaultAgentDir(): string {
   return process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
 }
 
-function parseCache(value: unknown): CatalogCache | null {
-  if (!isRecord(value) || value.version !== 1) return null;
-  const fetchedAt = finiteNumber(value.fetchedAt);
-  if (fetchedAt === null || !Array.isArray(value.models)) return null;
-  const models = value.models.filter(isDiscoveredModel);
-  const euroPrices: Record<string, PriceSet> = {};
-  if (isRecord(value.euroPrices)) {
-    for (const [id, price] of Object.entries(value.euroPrices)) {
-      if (!isRecord(price)) continue;
-      const input = finiteNumber(price.input);
-      const cacheRead = finiteNumber(price.cacheRead);
-      const output = finiteNumber(price.output);
-      if (input !== null && cacheRead !== null && output !== null) euroPrices[id] = { input, cacheRead, output };
-    }
-  }
-  return { version: 1, fetchedAt, models, euroPrices };
+const DISCOVERED_MODEL_KEYS = new Set([
+  "id",
+  "name",
+  "type",
+  "api",
+  "provider",
+  "baseUrl",
+  "reasoning",
+  "thinkingLevelMap",
+  "input",
+  "cost",
+  "contextWindow",
+  "maxTokens",
+]);
+const THINKING_MAP_KEYS = new Set(["off", ...THINKING_LEVELS]);
+
+function positiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value > 0;
+}
+
+function nonNegativeNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isThinkingLevelMap(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    Object.entries(value).every(
+      ([level, effort]) => THINKING_MAP_KEYS.has(level) && (typeof effort === "string" || effort === null),
+    )
+  );
 }
 
 function isDiscoveredModel(value: unknown): value is DiscoveredModel {
-  return (
-    isRecord(value) &&
-    typeof value.id === "string" &&
-    value.id.length > 0 &&
-    typeof value.name === "string" &&
-    typeof value.api === "string" &&
-    typeof value.baseUrl === "string" &&
-    typeof value.contextWindow === "number" &&
-    typeof value.maxTokens === "number"
-  );
+  if (!isRecord(value) || !Object.keys(value).every((key) => DISCOVERED_MODEL_KEYS.has(key))) return false;
+  if (typeof value.id !== "string" || value.id.trim().length === 0) return false;
+  if (typeof value.name !== "string" || value.name.trim().length === 0) return false;
+  if (value.type !== undefined && value.type !== "chat") return false;
+  if (value.api !== "mistral-conversations" || value.provider !== "mistral") return false;
+  if (value.baseUrl !== "https://api.mistral.ai") return false;
+  if (typeof value.reasoning !== "boolean") return false;
+  if (value.thinkingLevelMap !== undefined && !isThinkingLevelMap(value.thinkingLevelMap)) return false;
+  const input = value.input;
+  if (
+    !Array.isArray(input) ||
+    input.length === 0 ||
+    !input.includes("text") ||
+    !input.every((entry) => entry === "text" || entry === "image")
+  ) {
+    return false;
+  }
+  const cost = value.cost;
+  if (!isRecord(cost) || !["input", "output", "cacheRead", "cacheWrite"].every((key) => nonNegativeNumber(cost[key]))) {
+    return false;
+  }
+  const contextWindow = value.contextWindow;
+  const maxTokens = value.maxTokens;
+  return positiveInteger(contextWindow) && positiveInteger(maxTokens) && maxTokens <= contextWindow;
+}
+
+function parsePrice(value: unknown): PriceSet | null {
+  if (!isRecord(value)) return null;
+  const input = value.input;
+  const cacheRead = value.cacheRead;
+  const output = value.output;
+  if (!nonNegativeNumber(input) || !nonNegativeNumber(cacheRead) || !nonNegativeNumber(output)) return null;
+  return { input, cacheRead, output };
+}
+
+function parseCache(value: unknown): CatalogCache | null {
+  if (!isRecord(value) || value.version !== 1) return null;
+  const fetchedAt = finiteNumber(value.fetchedAt);
+  if (fetchedAt === null || fetchedAt < 0 || !Array.isArray(value.models)) return null;
+  const models: DiscoveredModel[] = [];
+  for (const model of value.models) {
+    if (!isDiscoveredModel(model)) return null;
+    models.push(model);
+  }
+  const euroPrices: Record<string, PriceSet> = {};
+  if (value.euroPrices !== undefined) {
+    if (!isRecord(value.euroPrices)) return null;
+    for (const [id, valuePrice] of Object.entries(value.euroPrices)) {
+      const price = parsePrice(valuePrice);
+      if (id.length === 0 || !price) return null;
+      euroPrices[id] = price;
+    }
+  }
+  return { version: 1, fetchedAt, models, euroPrices };
 }
 
 /** The discovery cache, or null when absent or unreadable. */
@@ -489,5 +548,5 @@ export function writeCatalogCache(agentDir: string, cache: CatalogCache): void {
 
 /** Whether a stored fetch timestamp is still inside the freshness window. */
 export function isFetchFresh(fetchedAt: number, now: number): boolean {
-  return fetchedAt > 0 && now - fetchedAt < CATALOG_CACHE_TTL_MS;
+  return fetchedAt > 0 && fetchedAt <= now && now - fetchedAt < CATALOG_CACHE_TTL_MS;
 }

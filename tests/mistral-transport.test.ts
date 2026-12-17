@@ -102,6 +102,34 @@ test("a rejected model goes out exactly as Pi ships it", async () => {
   assert.equal(payload.metadata, undefined);
 });
 
+test("native provider resolution is lazy", () => {
+  let loads = 0;
+  const streamSimple = mistralTransport(
+    () => true,
+    () => {
+      loads += 1;
+      throw new Error("native provider missing");
+    },
+  );
+  assert.equal(loads, 0, "registering the transport does not resolve Pi's provider");
+
+  const config = MODELS.find((model) => model.id === "mistral-medium-3.5");
+  assert.ok(config);
+  const model = {
+    ...config,
+    api: "mistral-conversations",
+    compat: undefined,
+    provider: MISTRAL_PROVIDER_ID,
+    baseUrl: "http://127.0.0.1:9",
+  } as unknown as Model<"mistral-conversations">;
+  const context = normalizeContext({
+    systemPrompt: "test",
+    messages: [{ role: "user", content: "Hello", timestamp: 0 }],
+  });
+  assert.throws(() => streamSimple(model, context, { apiKey: "placeholder-test-key" }), /native provider missing/);
+  assert.equal(loads, 1);
+});
+
 test("Pi's own payload hook runs first and its replacement keeps the metadata", async () => {
   let hookCalled = false;
   const streamSimple = mistralTransport(() => true);

@@ -28,12 +28,20 @@ const ATTRIBUTION_METADATA = {
 // `@earendil-works/pi-ai/api/mistral-conversations` directly. The built-in
 // mistral provider exposes the same native implementation through
 // providers/all, which resolves both installed and from a checkout.
-const nativeMistral = builtinProviders().find((provider) => provider.id === "mistral");
-if (!nativeMistral) {
-  throw new Error("Pi has no built-in mistral provider to stream through.");
+type NativeStreamSimple = (
+  model: Model<Api>,
+  context: TranscriptContext,
+  options?: SimpleStreamOptions,
+) => AssistantMessageEventStream;
+
+function getNativeStreamSimple(): NativeStreamSimple {
+  const nativeMistral = builtinProviders().find((provider) => provider.id === "mistral");
+  if (!nativeMistral) {
+    throw new Error("Pi has no built-in mistral provider to stream through.");
+  }
+  // The native dispatcher is a lexical arrow, so the bind is typing only.
+  return nativeMistral.streamSimple.bind(nativeMistral);
 }
-// The native dispatcher is a lexical arrow, so the bind is typing only.
-const nativeMistralStreamSimple = nativeMistral.streamSimple.bind(nativeMistral);
 
 /** Whether a request should carry the plan-attribution metadata. */
 export type AttributionGate = (
@@ -65,7 +73,16 @@ function withAttributionMetadata(options: SimpleStreamOptions | undefined, gate:
  * implementation; this never reimplements or proxies them. While the gate
  * rejects the request, its payload goes out exactly as Pi ships it.
  */
-export function mistralTransport(gate: AttributionGate) {
-  return (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream =>
-    nativeMistralStreamSimple(model, context, withAttributionMetadata(options, gate));
+export function mistralTransport(gate: AttributionGate, loadNative: () => NativeStreamSimple = getNativeStreamSimple) {
+  let nativeStream: NativeStreamSimple | undefined;
+  return (
+    model: Model<Api>,
+    context: TranscriptContext,
+    options?: SimpleStreamOptions,
+  ): AssistantMessageEventStream => {
+    // Resolve on first use so a missing native provider does not prevent the
+    // extension's OAuth and model-overlay registrations from loading.
+    nativeStream ??= loadNative();
+    return nativeStream(model, context, withAttributionMetadata(options, gate));
+  };
 }

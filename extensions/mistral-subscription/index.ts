@@ -1,6 +1,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+  type BudgetLevel,
   type FetchLike,
   fetchMistralBudget,
   formatBudgetLine,
@@ -126,14 +127,14 @@ export default function mistralSubscriptionExtension(
   const BUDGET_STATUS_KEY = "mistral-budget";
   const BUDGET_CACHE_TTL_MS = 10 * 60 * 1000;
   let budgetCache: { at: number; budget: MistralBudget } | null = null;
-  let budgetNotified = false;
+  let lastBudgetNotification: BudgetLevel | null = null;
   function rememberContext(ctx: ExtensionContext) {
     modelRegistry = ctx.modelRegistry;
   }
 
   function resetBudgetState() {
     budgetCache = null;
-    budgetNotified = false;
+    lastBudgetNotification = null;
   }
 
   async function readBudget(ctx: ExtensionContext, { force = false } = {}): Promise<MistralBudget | null> {
@@ -158,8 +159,12 @@ export default function mistralSubscriptionExtension(
     // notify travels to Paseo as a timeline notification; setStatus stays in the Pi footer.
     if (line) ctx.ui.setStatus(BUDGET_STATUS_KEY, line);
     const level = vibeBudgetLevel(budget);
-    if (level === "ok" || budgetNotified) return;
-    budgetNotified = true;
+    if (level === "ok") {
+      lastBudgetNotification = null;
+      return;
+    }
+    if (lastBudgetNotification === level) return;
+    lastBudgetNotification = level;
     if (level === "exhausted") {
       ctx.ui.notify(
         "Mistral plan budget is exhausted; requests will fail with 402 until it resets. Pay-as-you-go is off by default.",
@@ -236,7 +241,7 @@ export default function mistralSubscriptionExtension(
   // cache keeps it to one free read per TTL window.
   pi.on("turn_end", async (_event, ctx) => {
     rememberContext(ctx);
-    void showBudgetStatus(ctx);
+    await showBudgetStatus(ctx);
   });
 
   pi.registerCommand("mistral-subscription-status", {

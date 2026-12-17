@@ -205,6 +205,29 @@ test("PI_OFFLINE disables budget reads and explains the status command", async (
   }
 });
 
+test("exhaustion is reported after an earlier low-budget warning", async () => {
+  const clock = { at: 0 };
+  const budget = {
+    ...BUDGET_PAYLOAD,
+    vibe_budget: { ...BUDGET_PAYLOAD.vibe_budget, usage_percentage: 93.34 },
+  };
+  const captured = loadExtension(budget, SUBSCRIPTION_PAYLOAD, clock);
+  const ctx = fakeContext(captured);
+  await captured.handlers.get("session_start")?.({ reason: "new" }, ctx);
+  assert.equal(captured.notifications.length, 1);
+  assert.equal(captured.notifications[0]?.type, "warning");
+
+  clock.at = 10 * 60 * 1000;
+  budget.vibe_budget.usage_percentage = 100;
+  await captured.handlers.get("turn_end")?.({}, ctx);
+  assert.equal(captured.notifications.length, 2);
+  assert.equal(captured.notifications[1]?.type, "error");
+  assert.match(captured.notifications[1]?.message ?? "", /exhausted/);
+
+  await captured.handlers.get("turn_end")?.({}, ctx);
+  assert.equal(captured.notifications.length, 2, "the same level is not reported twice");
+});
+
 test("an exhausted plan budget notifies once per session", async () => {
   const clock = { at: 0 };
   const exhausted = {

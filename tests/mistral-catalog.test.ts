@@ -1,0 +1,548 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+
+import type { Api, Model } from "@earendil-works/pi-ai";
+import { type ExtensionAPI, ModelRuntime } from "@earendil-works/pi-coding-agent";
+
+import mistralSubscriptionExtension from "../extensions/mistral-subscription/index.ts";
+import {
+  type CatalogCache,
+  DEFAULT_MAX_TOKENS,
+  type DiscoveredModel,
+  euroPriceFor,
+  type FetchLike,
+  fetchMistralCatalog,
+  isFetchFresh,
+  MISTRAL_DOCS_MODEL_URL,
+  MISTRAL_DOCS_PRICING_URL,
+  MISTRAL_MODELS_URL,
+  parseCatalogEntry,
+  parseDocsModelPage,
+  parsePricingIndex,
+  readCatalogCache,
+  thinkingLevelMap,
+  writeCatalogCache,
+} from "../src/mistral-catalog.ts";
+import { withDiscoveredModels } from "../src/mistral-overlay.ts";
+
+const NOW = 1_797_535_200_000;
+const KEY = ["placeholder", "test", "key"].join("-");
+
+const apiEntry = (overrides: Record<string, unknown>) => ({
+  object: "model",
+  created: 1,
+  owned_by: "mistralai",
+  capabilities: { completion_chat: true, reasoning: false, vision: false },
+  name: "Model",
+  description: "",
+  max_context_length: 262_144,
+  max_images: 0,
+  reasoning_efforts: [],
+  aliases: [],
+  deprecation: null,
+  ...overrides,
+});
+
+const catalogPayload = {
+  object: "list",
+  data: [
+    apiEntry({
+      id: "mistral-5-nano",
+      name: "Mistral 5 Nano",
+      description: "Official Mistral 5 Nano model",
+      capabilities: { completion_chat: true, reasoning: true, vision: true },
+      max_context_length: 1_048_576,
+      reasoning_efforts: ["low", "high", "max"],
+      aliases: ["mistral-5-0-nano"],
+    }),
+    apiEntry({ id: "mistral-small-latest", name: "Mistral Small" }),
+    apiEntry({ id: "mistral-code-fim-latest", capabilities: { completion_chat: false } }),
+    apiEntry({ id: "mistral-legacy-2601", deprecation: "2026-01-01" }),
+  ],
+};
+
+const pricingIndexMarkdown = `# Pricing
+
+| Model | Input | Cached input | Output |
+| --- | --- | --- | --- |
+| [Mistral 5 Nano](/llms/models/mistral-5-nano/llms.txt) | $0.105 (0.0892€) /M Tokens | $0.0125 (0.0106€) /M Tokens | $0.3 (0.255€) /M Tokens |
+| [DeepSeek V4.1 Flash 1017](/llms/models/deepseek-v4-flash-1017/llms.txt) | $0.3 (0.255€) /M Tokens | $0.007 (0.006€) /M Tokens | $1.2 (1.02€) /M Tokens |
+`;
+
+const nanoPage = `# Mistral 5 Nano
+
+## Overview
+
+- **Version:** \`v5.0\`
+- **API model IDs:** \`mistral-5-nano\`, \`mistral-5-0-nano\`
+- **Context window:** 1M tokens
+- **Max output tokens:** 256K tokens
+
+## Pricing
+
+| Type | USD | EUR | Unit |
+| --- | --- | --- | --- |
+| Input | $0.105 | 0.0892€ | /M Tokens |
+| Cached input | $0.0125 | 0.0106€ | /M Tokens |
+| Output | $0.3 | 0.255€ | /M Tokens |
+`;
+
+const deepseekPage = `# DeepSeek V4.1 Flash 1017
+
+- **API model IDs:** \`deepseek-v4-1-flash-1017\`
+- **Max output tokens:** 128K tokens
+
+## Pricing
+
+| Type | USD | EUR | Unit |
+| --- | --- | --- | --- |
+| Input | $0.3 | 0.255€ | /M Tokens |
+| Cached input | - | - | /M Tokens |
+| Output | $1.2 | 1.02€ | /M Tokens |
+`;
+
+type Route = string | { status: number } | { body: string };
+
+/** A fetch double that answers by URL and records every call. */
+function stubFetch(routes: Record<string, Route>): FetchLike & { calls: string[] } {
+  const calls: string[] = [];
+  const fetchLike = (async (url: string) => {
+    calls.push(url);
+    const route = routes[url];
+    if (route === undefined) return new Response("not found", { status: 404 });
+    if (typeof route === "string") return new Response(route, { status: 200 });
+    if ("status" in route) return new Response("error", { status: route.status });
+    return new Response(route.body, { status: 200 });
+  }) as FetchLike & { calls: string[] };
+  fetchLike.calls = calls;
+  return fetchLike;
+}
+
+test("a model's thinking levels come from the API's reasoning_efforts", () => {
+  assert.deepEqual(thinkingLevelMap(["none", "low", "high", "xhigh", "max"], true), {
+    off: "none",
+    minimal: null,
+    low: "low",
+    medium: null,
+    high: "high",
+    xhigh: "xhigh",
+    max: "max",
+  });
+  assert.deepEqual(thinkingLevelMap(["low", "high", "max"], true), {
+    off: null,
+    minimal: null,
+    low: "low",
+    medium: null,
+    high: "high",
+    xhigh: null,
+    max: "max",
+  });
+  assert.equal(thinkingLevelMap(["high"], false), undefined, "a non-reasoning model gets no map");
+});
+
+test("a catalog entry is read defensively", () => {
+  assert.equal(parseCatalogEntry(null), null);
+  assert.equal(parseCatalogEntry({ name: "no id" }), null);
+  const entry = parseCatalogEntry({ id: "weird-model", capabilities: "nope", reasoning_efforts: "low" });
+  assert.ok(entry);
+  assert.equal(entry.chat, false, "a missing capabilities object is not a chat model");
+  assert.deepEqual(entry.efforts, []);
+  assert.equal(entry.contextWindow, null);
+  assert.equal(entry.name, "weird-model");
+});
+
+test("a docs page yields its API IDs, output cap and both currencies", () => {
+  const page = parseDocsModelPage(nanoPage);
+  assert.deepEqual(page.ids, ["mistral-5-nano", "mistral-5-0-nano"]);
+  assert.equal(page.maxTokens, 262_144);
+  assert.deepEqual(page.usd, { input: 0.105, cacheRead: 0.0125, output: 0.3 });
+  assert.deepEqual(page.eur, { input: 0.0892, cacheRead: 0.0106, output: 0.255 });
+
+  const partial = parseDocsModelPage(deepseekPage);
+  assert.deepEqual(partial.usd, { input: 0.3, cacheRead: 0, output: 1.2 }, "an absent cached row reads as zero");
+
+  assert.deepEqual(parseDocsModelPage("# Nothing here").ids, []);
+  assert.equal(parseDocsModelPage("# Nothing here").usd, null);
+});
+
+test("the pricing index maps labels to page slugs", () => {
+  const index = parsePricingIndex(pricingIndexMarkdown);
+  assert.equal(index.size, 2);
+  const nano = index.get("mistral-5-nano");
+  assert.ok(nano);
+  assert.equal(nano.label, "Mistral 5 Nano");
+  assert.deepEqual(nano.usd, { input: 0.105, cacheRead: 0, output: 0.3 });
+  assert.deepEqual(nano.eur, { input: 0.0892, cacheRead: 0, output: 0.255 });
+});
+
+test("the catalog adds only what Pi does not list, with docs metadata", async () => {
+  const fetchLike = stubFetch({
+    [MISTRAL_MODELS_URL]: JSON.stringify(catalogPayload),
+    [MISTRAL_DOCS_PRICING_URL]: pricingIndexMarkdown,
+    [MISTRAL_DOCS_MODEL_URL("mistral-5-nano")]: nanoPage,
+  });
+  const cache = await fetchMistralCatalog(fetchLike, KEY, { knownIds: new Set(["mistral-small-latest"]), now: NOW });
+
+  assert.ok(cache);
+  assert.deepEqual(
+    cache.models.map((model) => model.id),
+    ["mistral-5-nano"],
+    "a known id, a non-chat model and a deprecated model are all left out",
+  );
+  const nano = cache.models[0];
+  assert.equal(nano.provider, "mistral");
+  assert.equal(nano.api, "mistral-conversations");
+  assert.equal(nano.baseUrl, "https://api.mistral.ai");
+  assert.equal(nano.reasoning, true);
+  assert.deepEqual(nano.input, ["text", "image"]);
+  assert.equal(nano.contextWindow, 1_048_576);
+  assert.equal(nano.maxTokens, 262_144, "the docs output cap, which the API does not publish");
+  assert.deepEqual(nano.cost, { input: 0.105, output: 0.3, cacheRead: 0.0125, cacheWrite: 0 });
+  assert.deepEqual(nano.thinkingLevelMap, thinkingLevelMap(["low", "high", "max"], true));
+  assert.deepEqual(cache.euroPrices, { "mistral-5-nano": { input: 0.0892, cacheRead: 0.0106, output: 0.255 } });
+  assert.equal(
+    fetchLike.calls.some((url) => url.includes("mistral-small-latest")),
+    false,
+    "a model Pi already lists costs no docs request",
+  );
+});
+
+test("a model whose ID is not its docs slug resolves through the pricing index", async () => {
+  const fetchLike = stubFetch({
+    [MISTRAL_MODELS_URL]: JSON.stringify({
+      object: "list",
+      data: [
+        apiEntry({
+          id: "deepseek-v4-1-flash-1017",
+          name: "deepseek-v4-1-flash-1017",
+          description: "DeepSeek V4.1 Flash 1017 with a 1M context limit",
+          capabilities: { completion_chat: true, reasoning: true, vision: true },
+          reasoning_efforts: ["none", "low", "high", "xhigh", "max"],
+        }),
+      ],
+    }),
+    [MISTRAL_DOCS_PRICING_URL]: pricingIndexMarkdown,
+    [MISTRAL_DOCS_MODEL_URL("deepseek-v4-flash-1017")]: deepseekPage,
+  });
+  const cache = await fetchMistralCatalog(fetchLike, KEY, { knownIds: new Set(), now: NOW });
+
+  assert.ok(cache);
+  const model = cache.models[0];
+  assert.equal(model.id, "deepseek-v4-1-flash-1017");
+  assert.equal(model.maxTokens, 131_072, "128K from the docs page found by label");
+  assert.equal(model.cost.input, 0.3);
+  assert.equal(model.thinkingLevelMap?.off, "none");
+});
+
+test("an undocumented model is added with the conservative defaults", async () => {
+  const fetchLike = stubFetch({
+    [MISTRAL_MODELS_URL]: JSON.stringify({
+      object: "list",
+      data: [apiEntry({ id: "mystery-model", name: "Mystery", max_context_length: 262_144 })],
+    }),
+    [MISTRAL_DOCS_PRICING_URL]: pricingIndexMarkdown,
+  });
+  const cache = await fetchMistralCatalog(fetchLike, KEY, { knownIds: new Set(), now: NOW });
+
+  assert.ok(cache);
+  assert.equal(cache.models.length, 1);
+  assert.equal(cache.models[0].maxTokens, DEFAULT_MAX_TOKENS);
+  assert.deepEqual(cache.models[0].cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  assert.deepEqual(cache.euroPrices, {});
+});
+
+test("a docs page that does not list the API ID is not trusted", async () => {
+  const fetchLike = stubFetch({
+    [MISTRAL_MODELS_URL]: JSON.stringify({
+      object: "list",
+      data: [apiEntry({ id: "mismatch-model", name: "Mismatch" })],
+    }),
+    [MISTRAL_DOCS_PRICING_URL]: pricingIndexMarkdown,
+    // The page exists under the model's own ID but describes something else.
+    [MISTRAL_DOCS_MODEL_URL("mismatch-model")]: nanoPage,
+  });
+  const cache = await fetchMistralCatalog(fetchLike, KEY, { knownIds: new Set(), now: NOW });
+
+  assert.ok(cache);
+  assert.equal(cache.models[0].maxTokens, DEFAULT_MAX_TOKENS);
+  assert.equal(cache.models[0].cost.input, 0);
+  assert.deepEqual(cache.euroPrices, {});
+});
+
+test("a failing catalog read keeps the caller's catalog", async () => {
+  for (const route of [{ status: 401 }, { status: 500 }, { body: "not json" }, { body: '{"data":"nope"}' }]) {
+    const fetchLike = stubFetch({ [MISTRAL_MODELS_URL]: route });
+    assert.equal(await fetchMistralCatalog(fetchLike, KEY, { knownIds: new Set(), now: NOW }), null);
+  }
+  const throwing = (async () => {
+    throw new Error("network down");
+  }) as unknown as FetchLike;
+  assert.equal(await fetchMistralCatalog(throwing, KEY, { knownIds: new Set(), now: NOW }), null);
+});
+
+test("an empty delta is a successful read", async () => {
+  const fetchLike = stubFetch({
+    [MISTRAL_MODELS_URL]: JSON.stringify({ object: "list", data: [apiEntry({ id: "mistral-small-latest" })] }),
+  });
+  const cache = await fetchMistralCatalog(fetchLike, KEY, { knownIds: new Set(["mistral-small-latest"]), now: NOW });
+
+  assert.deepEqual(cache, { version: 1, fetchedAt: NOW, models: [], euroPrices: {} });
+});
+
+test("a model served under several names is added once, under its documented name", async () => {
+  const fetchLike = stubFetch({
+    [MISTRAL_MODELS_URL]: JSON.stringify({
+      object: "list",
+      data: [
+        apiEntry({
+          id: "mistral-5-nano",
+          name: "mistral-5-nano",
+          capabilities: { completion_chat: true, reasoning: true, vision: true },
+          reasoning_efforts: ["low", "high", "max"],
+          aliases: ["mistral-5-0-nano"],
+        }),
+        apiEntry({
+          id: "mistral-5-0-nano",
+          name: "mistral-5-nano",
+          capabilities: { completion_chat: true, reasoning: true, vision: true },
+          reasoning_efforts: ["low", "high", "max"],
+          aliases: ["mistral-5-nano"],
+        }),
+      ],
+    }),
+    [MISTRAL_DOCS_PRICING_URL]: pricingIndexMarkdown,
+    [MISTRAL_DOCS_MODEL_URL("mistral-5-nano")]: nanoPage,
+  });
+  const cache = await fetchMistralCatalog(fetchLike, KEY, { knownIds: new Set(), now: NOW });
+
+  assert.ok(cache);
+  assert.deepEqual(
+    cache.models.map((model) => model.id),
+    ["mistral-5-nano"],
+    "the pinned twin is not a second entry, and the docs page picks the name",
+  );
+});
+
+test("a model Pi already lists under one of its names is left alone", async () => {
+  const fetchLike = stubFetch({
+    [MISTRAL_MODELS_URL]: JSON.stringify({
+      object: "list",
+      data: [
+        apiEntry({ id: "mistral-small-latest", aliases: ["mistral-small-2603", "magistral-small-latest"] }),
+        apiEntry({ id: "magistral-small-latest", aliases: ["mistral-small-latest", "mistral-small-2603"] }),
+      ],
+    }),
+    [MISTRAL_DOCS_PRICING_URL]: pricingIndexMarkdown,
+  });
+  const cache = await fetchMistralCatalog(fetchLike, KEY, {
+    knownIds: new Set(["mistral-small-2603"]),
+    now: NOW,
+  });
+
+  assert.deepEqual(cache?.models, [], "the alias group is already covered");
+  assert.equal(
+    fetchLike.calls.some((url) => url.includes("/llms/models/")),
+    false,
+    "a covered group costs no docs request",
+  );
+});
+
+test("a group the sign-in hid is never re-added", async () => {
+  const fetchLike = stubFetch({
+    [MISTRAL_MODELS_URL]: JSON.stringify({
+      object: "list",
+      data: [apiEntry({ id: "pixtral-large-latest", aliases: ["pixtral-large-2411"] })],
+    }),
+    [MISTRAL_DOCS_PRICING_URL]: pricingIndexMarkdown,
+  });
+  const cache = await fetchMistralCatalog(fetchLike, KEY, {
+    knownIds: new Set(),
+    excludedIds: new Set(["pixtral-large-latest"]),
+    now: NOW,
+  });
+
+  assert.deepEqual(cache?.models, []);
+});
+
+test("the cache round-trips, rejects junk and expires after a day", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-mistral-cache-"));
+  try {
+    assert.equal(readCatalogCache(dir), null, "no cache file yet");
+    const cache: CatalogCache = {
+      version: 1,
+      fetchedAt: NOW,
+      models: [
+        {
+          id: "mistral-5-nano",
+          name: "Mistral 5 Nano",
+          api: "mistral-conversations",
+          provider: "mistral",
+          baseUrl: "https://api.mistral.ai",
+          reasoning: true,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 1_048_576,
+          maxTokens: 262_144,
+        },
+      ],
+      euroPrices: { "mistral-5-nano": { input: 0.0892, cacheRead: 0.0106, output: 0.255 } },
+    };
+    writeCatalogCache(dir, cache);
+    assert.deepEqual(readCatalogCache(dir), cache);
+
+    await writeFile(join(dir, "mistral-catalog-cache.json"), "{not json");
+    assert.equal(readCatalogCache(dir), null);
+    await writeFile(
+      join(dir, "mistral-catalog-cache.json"),
+      JSON.stringify({ version: 2, fetchedAt: NOW, models: [] }),
+    );
+    assert.equal(readCatalogCache(dir), null, "an unknown version is ignored");
+
+    assert.equal(isFetchFresh(NOW, NOW), true);
+    assert.equal(isFetchFresh(NOW, NOW + 23 * 60 * 60 * 1000), true);
+    assert.equal(isFetchFresh(NOW, NOW + 25 * 60 * 60 * 1000), false);
+    assert.equal(isFetchFresh(0, NOW), false, "never fetched");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("euro rates are only reported when they are usable", () => {
+  const prices = { "mistral-5-nano": { input: 0.0892, cacheRead: 0.0106, output: 0.255 } };
+  assert.deepEqual(euroPriceFor(prices, "mistral-5-nano"), prices["mistral-5-nano"]);
+  assert.equal(euroPriceFor(prices, "mistral-large-4"), null);
+  assert.equal(euroPriceFor({ zero: { input: 0, cacheRead: 0, output: 0 } }, "zero"), null);
+});
+
+const discovered = (id: string): DiscoveredModel => ({
+  id,
+  name: id,
+  api: "mistral-conversations",
+  provider: "mistral",
+  baseUrl: "https://api.mistral.ai",
+  reasoning: false,
+  input: ["text"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  contextWindow: 1_000,
+  maxTokens: 100,
+});
+
+const model = (id: string): Model<Api> =>
+  ({
+    id,
+    name: id,
+    api: "mistral-conversations",
+    provider: "mistral",
+    baseUrl: "https://api.mistral.ai",
+    reasoning: false,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 1_000,
+    maxTokens: 100,
+  }) as Model<Api>;
+
+test("discovered models are appended, never substituting or resurrecting", () => {
+  const catalog = [model("mistral-large-4"), model("mistral-medium-latest")];
+  const merged = withDiscoveredModels(catalog, [
+    discovered("mistral-5-nano"),
+    discovered("mistral-large-4"),
+    discovered("mistral-nemo"),
+  ]);
+
+  assert.deepEqual(
+    merged.map((entry) => entry.id),
+    ["mistral-large-4", "mistral-medium-latest", "mistral-5-nano"],
+    "a hidden ID never comes back and an existing ID keeps Pi's entry",
+  );
+  assert.equal(merged[0], catalog[0], "Pi's metadata object is preserved");
+  assert.deepEqual(subscriptionOnly(catalog), withDiscoveredModels(catalog, []), "no discovery changes nothing");
+});
+
+function subscriptionOnly(models: Model<Api>[]): Model<Api>[] {
+  return withDiscoveredModels(models, []);
+}
+
+async function withRuntime<T>(
+  credentials: Record<string, unknown>,
+  cache: CatalogCache | null,
+  run: (runtime: ModelRuntime) => Promise<T>,
+): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), "pi-mistral-catalog-"));
+  try {
+    await writeFile(join(dir, "auth.json"), JSON.stringify(credentials));
+    if (cache) writeCatalogCache(dir, cache);
+    const runtime = await ModelRuntime.create({
+      authPath: join(dir, "auth.json"),
+      modelsPath: join(dir, "models.json"),
+      catalogBaseUrl: "http://127.0.0.1:9",
+      refreshOnCreate: false,
+    });
+    mistralSubscriptionExtension(
+      {
+        registerProvider: (id: string, config: Parameters<ModelRuntime["registerProvider"]>[1]) =>
+          runtime.registerProvider(id, config),
+        registerCommand: () => {},
+        on: () => {},
+      } as unknown as ExtensionAPI,
+      {
+        agentDir: dir,
+        // No test may reach the network: the catalog read must fail cleanly.
+        fetch: (async () => new Response("offline", { status: 503 })) as FetchLike,
+      },
+    );
+    // Registering schedules Pi's own refresh; wait for the credential to be
+    // composed so the list asserted on is the settled one.
+    for (let attempt = 0; attempt < 50 && !runtime.isUsingSubscription("mistral"); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await runtime.refresh({ allowNetwork: false });
+    return await run(runtime);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+const oauth = { type: "oauth", access: KEY, refresh: "mistral-browser-sign-in", expires: 4_102_444_800_000 };
+
+const cacheWith = (models: DiscoveredModel[]): CatalogCache => ({
+  version: 1,
+  fetchedAt: NOW,
+  models,
+  euroPrices: {},
+});
+
+test("a signed-in session sees the cached models the API served", async () => {
+  await withRuntime({ mistral: oauth }, cacheWith([discovered("mistral-5-nano")]), async (runtime) => {
+    const ids = runtime.getModels("mistral").map((entry) => entry.id);
+    assert.ok(ids.includes("mistral-5-nano"));
+    assert.equal(ids.includes("mistral-nemo"), false, "the sign-in overlay still wins");
+  });
+});
+
+test("API-key use of the built-in provider stays exactly as Pi ships it", async () => {
+  const credentials = { mistral: { type: "api_key", key: KEY } };
+  const plain = await withRuntime(credentials, null, async (runtime) =>
+    runtime.getModels("mistral").map((entry) => entry.id),
+  );
+  const withCache = await withRuntime(credentials, cacheWith([discovered("mistral-5-nano")]), async (runtime) =>
+    runtime.getModels("mistral").map((entry) => entry.id),
+  );
+
+  assert.ok(plain.length > 0);
+  assert.deepEqual(withCache, plain, "an API key never gains discovered models");
+});
+
+test("a hidden ID in the cache cannot come back", async () => {
+  await withRuntime(
+    { mistral: oauth },
+    cacheWith([discovered("mistral-nemo"), discovered("mistral-5-nano")]),
+    async (runtime) => {
+      const ids = runtime.getModels("mistral").map((entry) => entry.id);
+      assert.equal(ids.includes("mistral-nemo"), false);
+      assert.ok(ids.includes("mistral-5-nano"));
+    },
+  );
+});

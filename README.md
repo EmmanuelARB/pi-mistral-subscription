@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A [Pi](https://github.com/earendil-works/pi) package that lets you use your Mistral subscription with Pi's built-in `mistral` provider.
-It adds browser sign-in through Mistral AI Studio to `/login`. Pi supplies the model catalog, streaming, and prompt caching; the extension filters a few catalog entries when you sign in, and adds one field to each request: the client metadata Mistral needs to bill your plan instead of your API budget.
+It adds browser sign-in through Mistral AI Studio to `/login`. Pi supplies streaming and prompt caching; while you are signed in, the extension completes Pi's model catalog with what the Mistral API serves, hides a few entries Mistral refuses on a subscription, and adds one field to each request: the client metadata Mistral needs to bill your plan instead of your API budget.
 It runs no proxy server and contains no credentials, tokens or API keys.
 
 Install from `main` or a pinned [release tag](https://github.com/EmmanuelARB/pi-mistral-subscription/releases). Changes land through reviewed pull requests with a passing gate.
@@ -71,6 +71,7 @@ The sign-in returns a Mistral API key, which Pi stores in `auth.json`. Pi keeps 
 - **`--api-key` wins for that run.** `pi --api-key <key> --model mistral/<id>` uses your API key instead of the subscription. The key can end up in your shell history.
 - **`/logout` only removes the key from Pi.** It stays valid at Mistral until you revoke it in the console. The session keeps its model until you pick another one.
 - **Signed-in requests carry plan-attribution metadata.** Each request adds the client metadata Mistral Vibe sends, so usage draws on your plan's Vibe Code budget; see [Usage and billing](#usage-and-billing).
+- **The model list follows the Mistral API.** While signed in, the extension adds the chat models Mistral serves that Pi does not list yet, with the context window, output cap, image support, thinking levels and rates its documentation publishes. It reads `GET /v1/models` and the Mistral documentation once a day, caches the result in the Pi agent directory, and never overrides a model Pi already lists.
 - **Pi shows the plan budget.** While signed in, the footer carries the remaining Vibe Code budget and its reset date, a warning appears near exhaustion, and `/mistral-subscription-status` prints the plan, both budgets and pay-as-you-go state. The reads are the free billing endpoints Mistral Vibe's own gauge uses, cached for ten minutes.
 - **Run `/logout` before you remove this package.** Pi cannot use a stored sign-in without it and leaves `mistral` unavailable, even with `MISTRAL_API_KEY` set.
 
@@ -84,11 +85,15 @@ Mistral decides per request which budget a completion draws from: only requests 
 
 So while you are signed in, this package routes every `mistral` request through Pi's native streaming with Vibe's metadata (`call_type: "main_call"`, `call_source: "vibe_code"`, `host_kind: "local"`) added. The transport itself is untouched Pi code; without a sign-in, or with `--api-key`, requests go out exactly as Pi ships them and bill as ordinary API usage.
 
-Pi shows the API-equivalent price of what you use. That figure is not a bill.
+Pi shows the API-equivalent price of what you use. That figure is not a bill: Pi models cost in US dollars, so a discovered model carries Mistral's published USD rate, while `/mistral-subscription-status` also prints the euro rate and the plan budget stays in the currency Mistral bills it in.
 
 ## Model reference
 
-Pi's catalog supplies model availability, reasoning levels, image support, and output limits for the built-in `mistral` provider. When you sign in, the extension hides IDs that Mistral rejected during a subscription check on 2026-10-31.
+Pi's catalog supplies model availability, reasoning levels, image support, and output limits for the built-in `mistral` provider. When you sign in, the extension hides IDs that Mistral rejected during a subscription check on 2026-10-31, and adds the models Mistral serves beyond Pi's catalog.
+
+Discovery keeps Pi's metadata wherever Pi has it. For a model Pi does not list, the extension takes the ID, thinking levels, image support, context window and `max_context_length` from `GET /v1/models`, and the output cap plus the rates from Mistral's documentation pages (`docs.mistral.ai/llms/models/<id>/llms.txt`). A model without a documentation page is still added, with a conservative 32 768-token output cap and no rate. Mistral serves one model under several names; the extension adds one entry per model, under the name Mistral's documentation lists first.
+
+Network use while signed in: one `GET /v1/models`, one documentation pricing index, and one documentation page per added model, at most once every 24 hours. `PI_OFFLINE` disables all of it, and an API-key setup never reaches it.
 
 Older Pi versions may need to fetch the online catalog before models such as Large 4 and GLM 5.3 appear. Open `/model` in an interactive session to refresh the catalog. Print mode uses Pi's bundled catalog and any catalog it has already fetched.
 
@@ -128,7 +133,8 @@ node --test --import tsx tests/models.test.ts
 Project layout:
 
 - `extensions/mistral-subscription/index.ts`: the Pi extension entry point. It adds the sign-in to the built-in `mistral` provider, keeps the deprecated `mistral-subscription` provider and registers the `/mistral-subscription-status` command.
-- `src/mistral-overlay.ts`: model IDs to hide while signed in.
+- `src/mistral-overlay.ts`: model IDs to hide while signed in, and the merge that appends discovered models without overriding Pi's.
+- `src/mistral-catalog.ts`: the discovery read (`GET /v1/models` plus Mistral's documentation pages), its mapping to Pi models, and the on-disk cache.
 - `src/mistral-transport.ts`: the sign-in-gated wrapper over Pi's native mistral streaming that adds the plan-attribution metadata to each request.
 - `src/mistral-budget.ts`: reads Mistral's billing endpoints for the plan budget shown in the footer, the status command and the exhaustion warning.
 - `src/models.ts`: the fixed model list of the deprecated provider.
@@ -140,7 +146,16 @@ Project layout:
 
 ### Change models
 
-Pi owns the catalog. If you confirm that a subscription key cannot use a listed model, update [`src/mistral-overlay.ts`](src/mistral-overlay.ts) and `tests/mistral-overlay.test.ts`. Live requests spend subscription quota and require the owner's authorization. Once authorized, sign in with `/login` and run:
+Pi owns the catalog, and `src/mistral-catalog.ts` completes it from Mistral's own API. If a model is missing while you are signed in, first check what Mistral serves and what its documentation says:
+
+```sh
+curl -s https://api.mistral.ai/v1/models -H "Authorization: Bearer $MISTRAL_API_KEY" | jq '.data[].id'
+curl -s https://docs.mistral.ai/llms/models/<api-model-id>/llms.txt
+```
+
+A model the API lists but Pi still does not show usually means a stale cache: delete `${PI_CODING_AGENT_DIR:-~/.pi/agent}/mistral-catalog-cache.json` and start a session. If the documentation page is missing, the model is added with defaults instead.
+
+Known model IDs and their limits stay documented here: if you confirm that a subscription key cannot use a listed model, add it to [`src/mistral-overlay.ts`](src/mistral-overlay.ts) and extend `tests/mistral-overlay.test.ts`. Live requests spend subscription quota and require the owner's authorization. Once authorized, sign in with `/login` and run:
 
 ```sh
 pi -e . --model mistral/<api-model-id>

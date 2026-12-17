@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import { type Model, normalizeContext, type SimpleStreamOptions } from "@earendil-works/pi-ai";
@@ -8,6 +10,10 @@ import type { ExtensionAPI, ExtensionContext, ProviderConfig } from "@earendil-w
 import mistralSubscriptionExtension from "../extensions/mistral-subscription/index.ts";
 import { mistralTransport } from "../src/mistral-transport.ts";
 import { MISTRAL_PROVIDER_ID, MISTRAL_SUBSCRIPTION_PROVIDER_ID, MODELS } from "../src/models.ts";
+
+// Tests always point the catalog cache at a non-existent directory: no test may
+// read the developer's real discovery cache.
+const TEST_AGENT_DIR = join(tmpdir(), "pi-mistral-test-agent");
 
 const ATTRIBUTION_METADATA = { call_type: "main_call", call_source: "vibe_code", host_kind: "local" };
 
@@ -61,11 +67,14 @@ function registerExtension(): {
 } {
   const registrations = new Map<string, ProviderConfig>();
   const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void>>();
-  mistralSubscriptionExtension({
-    registerProvider: (id: string, config: ProviderConfig) => registrations.set(id, config),
-    registerCommand: () => {},
-    on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void>) => handlers.set(event, handler),
-  } as unknown as ExtensionAPI);
+  mistralSubscriptionExtension(
+    {
+      registerProvider: (id: string, config: ProviderConfig) => registrations.set(id, config),
+      registerCommand: () => {},
+      on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void>) => handlers.set(event, handler),
+    } as unknown as ExtensionAPI,
+    { agentDir: TEST_AGENT_DIR },
+  );
   return { registrations, handlers };
 }
 

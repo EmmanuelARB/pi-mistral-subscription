@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import { type Model, normalizeContext, type SimpleStreamOptions } from "@earendil-works/pi-ai";
@@ -8,6 +10,10 @@ import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-age
 
 import mistralSubscriptionExtension from "../extensions/mistral-subscription/index.ts";
 import { MISTRAL_PROVIDER_ID, MISTRAL_SUBSCRIPTION_PROVIDER_ID, MODELS } from "../src/models.ts";
+
+// Tests always point the catalog cache at a non-existent directory: no test may
+// read the developer's real discovery cache.
+const TEST_AGENT_DIR = join(tmpdir(), "pi-mistral-test-agent");
 
 async function requestPayload(id: string, options?: SimpleStreamOptions): Promise<Record<string, unknown>> {
   let payload: Record<string, unknown> | undefined;
@@ -116,11 +122,14 @@ test("non-reasoning models omit reasoning parameters", async () => {
 
 test("extension delegates to Pi's native streaming implementation", () => {
   const registrations = new Map<string, ProviderConfig>();
-  mistralSubscriptionExtension({
-    registerProvider: (id: string, config: ProviderConfig) => registrations.set(id, config),
-    registerCommand: () => {},
-    on: () => {},
-  } as unknown as ExtensionAPI);
+  mistralSubscriptionExtension(
+    {
+      registerProvider: (id: string, config: ProviderConfig) => registrations.set(id, config),
+      registerCommand: () => {},
+      on: () => {},
+    } as unknown as ExtensionAPI,
+    { agentDir: TEST_AGENT_DIR },
+  );
   const builtIn = registrations.get(MISTRAL_PROVIDER_ID);
   const deprecated = registrations.get(MISTRAL_SUBSCRIPTION_PROVIDER_ID);
   assert.ok(builtIn?.oauth);

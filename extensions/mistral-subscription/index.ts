@@ -1,3 +1,4 @@
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   type FetchLike,
@@ -7,8 +8,17 @@ import {
   type MistralBudget,
   vibeBudgetLevel,
 } from "../../src/mistral-budget.ts";
+import {
+  defaultAgentDir,
+  euroPriceFor,
+  fetchMistralCatalog,
+  isFetchFresh,
+  type PriceSet,
+  readCatalogCache,
+  writeCatalogCache,
+} from "../../src/mistral-catalog.ts";
 import { mistralOAuth } from "../../src/mistral-oauth.ts";
-import { subscriptionModels } from "../../src/mistral-overlay.ts";
+import { unavailableModelIds, withDiscoveredModels } from "../../src/mistral-overlay.ts";
 import { mistralTransport } from "../../src/mistral-transport.ts";
 import {
   MISTRAL_API_ID,
@@ -42,6 +52,8 @@ export type MistralSubscriptionDependencies = {
   fetch?: FetchLike;
   /** Injected by tests; defaults to Date.now. */
   now?: () => number;
+  /** Injected by tests; defaults to Pi's agent directory. */
+  agentDir?: string;
 };
 
 export default function mistralSubscriptionExtension(
@@ -50,17 +62,31 @@ export default function mistralSubscriptionExtension(
 ) {
   const fetchLike: FetchLike = dependencies.fetch ?? globalThis.fetch.bind(globalThis);
   const now: () => number = dependencies.now ?? Date.now;
+  const agentDir = dependencies.agentDir ?? defaultAgentDir();
+  // Models Mistral serves beyond Pi's catalog, from the last successful read.
+  // Only a browser sign-in reaches them: `oauth.modifyModels` is the hook Pi
+  // runs with a stored OAuth credential, so API-key use of `mistral` keeps
+  // exactly the catalog Pi ships, and nothing here is fetched for it.
+  const cachedCatalog = readCatalogCache(agentDir);
+  let discovered = cachedCatalog?.models ?? [];
+  let euroPrices: Record<string, PriceSet> = cachedCatalog?.euroPrices ?? {};
+  let catalogFetchedAt = cachedCatalog?.fetchedAt ?? 0;
   // The transport gate mirrors onSubscription from the events that see the
   // active model: only requests on the plan carry the plan-attribution metadata,
   // so plain API-key use of `mistral` stays exactly as Pi ships it. The stream
   // itself stays Pi's native implementation.
   const streamSimple = mistralTransport((model) => model.provider === MISTRAL_SUBSCRIPTION_PROVIDER_ID || signInActive);
 
-  pi.registerProvider(MISTRAL_PROVIDER_ID, {
+  const providerRegistration = () => ({
     api: MISTRAL_API_ID,
     streamSimple,
-    oauth: { ...mistralOAuth, modifyModels: subscriptionModels },
+    oauth: {
+      ...mistralOAuth,
+      modifyModels: (models: Model<Api>[]) => withDiscoveredModels(models, discovered),
+    },
   });
+
+  pi.registerProvider(MISTRAL_PROVIDER_ID, providerRegistration());
 
   // Without this provider, existing settings and sessions silently fall back to
   // another provider or model. It keeps them working until they move to `mistral`.
@@ -127,10 +153,48 @@ export default function mistralSubscriptionExtension(
     }
   }
 
+  /**
+   * Adds the models Mistral serves beyond Pi's catalog. Pi's own catalog stays
+   * the source for everything it lists, and only the sign-in is extended: an
+   * API-key setup never reaches this path, and `PI_OFFLINE` keeps it local.
+   * A catalog problem never interrupts a session.
+   */
+  async function refreshCatalog(ctx: ExtensionContext) {
+    try {
+      if (process.env.PI_OFFLINE !== undefined) return;
+      if (isFetchFresh(catalogFetchedAt, now())) return;
+      const all = ctx.modelRegistry.getAll();
+      const signedIn = all.find((model) => model.provider === MISTRAL_PROVIDER_ID && model.api === MISTRAL_API_ID);
+      if (!signedIn || !ctx.modelRegistry.isUsingOAuth(signedIn)) return;
+      const apiKey = await ctx.modelRegistry.getApiKeyForProvider(MISTRAL_PROVIDER_ID);
+      if (!apiKey) return;
+      const knownIds = new Set(all.filter((model) => model.provider === MISTRAL_PROVIDER_ID).map((model) => model.id));
+      const catalog = await fetchMistralCatalog(fetchLike, apiKey, {
+        knownIds,
+        excludedIds: unavailableModelIds,
+        now: now(),
+      });
+      if (!catalog) return;
+      const added = catalog.models.filter((model) => !knownIds.has(model.id)).map((model) => model.id);
+      discovered = catalog.models;
+      euroPrices = catalog.euroPrices;
+      catalogFetchedAt = catalog.fetchedAt;
+      writeCatalogCache(agentDir, catalog);
+      // Pi recomposes the provider, so the new models land without a restart.
+      pi.registerProvider(MISTRAL_PROVIDER_ID, providerRegistration());
+      if (added.length > 0 && ctx.hasUI) {
+        ctx.ui.notify(`Mistral catalog: added ${added.join(", ")} from the Mistral API.`, "info");
+      }
+    } catch {
+      // Keep the session and the catalog we already have.
+    }
+  }
+
   pi.on("session_start", async (_event, ctx) => {
     warnIfDeprecated(ctx.model, ctx);
     refreshSignInState(ctx.model, ctx);
     resetBudgetState();
+    await refreshCatalog(ctx);
     await showBudgetStatus(ctx, { force: true });
   });
   pi.on("model_select", async (event, ctx) => {
@@ -159,7 +223,23 @@ export default function mistralSubscriptionExtension(
         return;
       }
       const summary = formatBudgetSummary(budget);
-      ctx.ui.notify(summary ?? "Mistral answered without budget details.", "info");
+      const price = formatModelPrice(ctx.model, euroPrices);
+      const lines = [summary, price].filter((line): line is string => line !== null);
+      ctx.ui.notify(lines.length > 0 ? lines.join("\n") : "Mistral answered without budget details.", "info");
     },
   });
+}
+
+function formatRate(value: number): string {
+  return `${Number(value.toFixed(4))}`;
+}
+
+/** The active model's published euro rates, which the plan is billed against. */
+function formatModelPrice(model: ExtensionContext["model"], euroPrices: Record<string, PriceSet>): string | null {
+  if (model?.provider !== MISTRAL_PROVIDER_ID) return null;
+  const price = euroPriceFor(euroPrices, model.id);
+  if (!price) return null;
+  return `${model.name}: ${formatRate(price.input)} €/M input · ${formatRate(price.cacheRead)} €/M cached · ${formatRate(
+    price.output,
+  )} €/M output`;
 }

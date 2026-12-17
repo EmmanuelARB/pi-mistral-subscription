@@ -1,0 +1,477 @@
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
+import type { Api, Model } from "@earendil-works/pi-ai";
+import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
+
+import { isRecord } from "./type-guards.ts";
+
+export const MISTRAL_MODELS_URL = "https://api.mistral.ai/v1/models";
+// Mistral publishes per-model rates in both currencies in its documentation
+// Markdown (checked live 2026-12-17). The API itself has no pricing endpoint:
+// every `/v1/models/pricing` shape answers 404, and a model record carries no
+// price field. Docs are therefore the only machine-readable source.
+export const MISTRAL_DOCS_PRICING_URL = "https://docs.mistral.ai/llms/inference/pricing/llms.txt";
+export const MISTRAL_DOCS_MODEL_URL = (slug: string) => `https://docs.mistral.ai/llms/models/${slug}/llms.txt`;
+
+export const CATALOG_CACHE_FILE = "mistral-catalog-cache.json";
+export const CATALOG_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+// Pi requires a max output size; Mistral documents one per model but only on the
+// docs page, so an undocumented model gets a conservative cap.
+export const DEFAULT_MAX_TOKENS = 32_768;
+const MAX_DOCS_FETCHES = 40;
+const DOCS_CONCURRENCY = 4;
+const REQUEST_TIMEOUT_MS = 8_000;
+
+export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
+
+/** Per-million-token rates in one currency. */
+export type PriceSet = { input: number; cacheRead: number; output: number };
+
+/** A model Pi does not ship, ready to append to the `mistral` catalog. */
+export type DiscoveredModel = Extract<ProviderModelConfig, { type?: "chat" }> & {
+  api: Api;
+  provider: string;
+  baseUrl: string;
+};
+
+export type CatalogCache = {
+  version: 1;
+  fetchedAt: number;
+  models: DiscoveredModel[];
+  /** Euro rates by model id, for the status command; Pi's cost field is USD. */
+  euroPrices: Record<string, PriceSet>;
+};
+
+const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+}
+
+/**
+ * Pi's thinking levels mapped to the `reasoning_effort` values the model
+ * accepts, taken straight from the API's `reasoning_efforts` list. A level the
+ * model does not accept stays null, so Pi never offers it.
+ */
+export function thinkingLevelMap(
+  efforts: readonly string[],
+  reasoning: boolean,
+): NonNullable<Model<Api>["thinkingLevelMap"]> | undefined {
+  if (!reasoning) return undefined;
+  const map: Record<string, string | null> = { off: efforts.includes("none") ? "none" : null };
+  for (const level of THINKING_LEVELS) map[level] = efforts.includes(level) ? level : null;
+  return map as NonNullable<Model<Api>["thinkingLevelMap"]>;
+}
+
+/** A `/v1/models` entry, reduced to what the mapping reads. */
+export type CatalogEntry = {
+  id: string;
+  name: string;
+  description: string;
+  chat: boolean;
+  vision: boolean;
+  reasoning: boolean;
+  aliases: string[];
+  contextWindow: number | null;
+  efforts: string[];
+  deprecated: boolean;
+};
+
+export function parseCatalogEntry(value: unknown): CatalogEntry | null {
+  if (!isRecord(value)) return null;
+  const id = value.id;
+  if (typeof id !== "string" || id.length === 0) return null;
+  const capabilities = isRecord(value.capabilities) ? value.capabilities : {};
+  const name = typeof value.name === "string" && value.name.length > 0 ? value.name : id;
+  return {
+    id,
+    name,
+    description: typeof value.description === "string" ? value.description : "",
+    chat: capabilities.completion_chat === true,
+    vision: capabilities.vision === true,
+    reasoning: capabilities.reasoning === true,
+    aliases: stringArray(value.aliases),
+    contextWindow: finiteNumber(value.max_context_length),
+    efforts: stringArray(value.reasoning_efforts),
+    deprecated: value.deprecation !== null && value.deprecation !== undefined,
+  };
+}
+
+/** What a docs model page adds: the IDs it covers, its output cap and its rates. */
+export type DocsModelPage = {
+  ids: string[];
+  maxTokens: number | null;
+  usd: PriceSet | null;
+  eur: PriceSet | null;
+};
+
+function parseTokenCount(text: string): number | null {
+  const match = /(\d+(?:\.\d+)?)\s*([KM])?/u.exec(text.trim());
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  // Mistral writes 1M for 1 048 576 tokens, so the suffixes are binary.
+  const scale = match[2] === "M" ? 1024 * 1024 : match[2] === "K" ? 1024 : 1;
+  return Math.round(value * scale);
+}
+
+function parseUsdCell(cell: string): number | null {
+  const match = /\$\s*(\d+(?:\.\d+)?)/u.exec(cell);
+  return match ? Number(match[1]) : null;
+}
+
+function parseEurCell(cell: string): number | null {
+  const match = /(\d+(?:\.\d+)?)\s*€/u.exec(cell);
+  return match ? Number(match[1]) : null;
+}
+
+function priceSet(rows: Map<string, string[]>): { usd: PriceSet; eur: PriceSet } | null {
+  const read = (label: string, key: "usd" | "eur"): number | null => {
+    const cells = rows.get(label);
+    if (!cells) return null;
+    return key === "usd" ? parseUsdCell(cells[1] ?? "") : parseEurCell(cells[2] ?? "");
+  };
+  const usd = { input: read("input", "usd"), cacheRead: read("cached input", "usd"), output: read("output", "usd") };
+  const eur = { input: read("input", "eur"), cacheRead: read("cached input", "eur"), output: read("output", "eur") };
+  const complete = (set: Record<string, number | null>) =>
+    set.input !== null && set.output !== null
+      ? ({ input: set.input, cacheRead: set.cacheRead ?? 0, output: set.output } as PriceSet)
+      : null;
+  const usdSet = complete(usd);
+  const eurSet = complete(eur);
+  if (!usdSet && !eurSet) return null;
+  return { usd: usdSet ?? { input: 0, cacheRead: 0, output: 0 }, eur: eurSet ?? { input: 0, cacheRead: 0, output: 0 } };
+}
+
+function pricingRows(markdown: string): Map<string, string[]> {
+  const rows = new Map<string, string[]>();
+  for (const line of markdown.split("\n")) {
+    if (!line.startsWith("|")) continue;
+    const cells = line.split("|").map((cell) => cell.trim());
+    // Leading and trailing empty cells come from the surrounding pipes.
+    const body = cells.slice(1, -1);
+    if (body.length < 2) continue;
+    const label = body[0].toLowerCase();
+    if (label === "type" || label === "---") continue;
+    rows.set(label, body);
+  }
+  return rows;
+}
+
+/** A docs model page: `API model IDs`, `Max output tokens` and the rate table. */
+export function parseDocsModelPage(markdown: string): DocsModelPage {
+  const idsMatch = /API model IDs:\*\*(.*)/u.exec(markdown);
+  const ids = idsMatch ? [...idsMatch[1].matchAll(/`([^`]+)`/gu)].map((match) => match[1]) : [];
+  const maxTokensMatch = /Max output tokens:\*\*(.*)/u.exec(markdown);
+  const prices = priceSet(pricingRows(markdown));
+  return {
+    ids,
+    maxTokens: maxTokensMatch ? parseTokenCount(maxTokensMatch[1]) : null,
+    usd: prices?.usd ?? null,
+    eur: prices?.eur ?? null,
+  };
+}
+
+/** The docs index: model label to page slug, for models whose slug is not their ID. */
+export type PricingEntry = { slug: string; label: string; usd: PriceSet | null; eur: PriceSet | null };
+export type PricingIndex = Map<string, PricingEntry>;
+
+export function parsePricingIndex(markdown: string): PricingIndex {
+  const index: PricingIndex = new Map();
+  for (const line of markdown.split("\n")) {
+    if (!line.startsWith("|")) continue;
+    const cells = line
+      .split("|")
+      .map((cell) => cell.trim())
+      .slice(1, -1);
+    if (cells.length < 4) continue;
+    const link = /\[([^\]]+)\]\((?:\.\.\/)*(?:\/llms)?\/models\/([^/)]+)\/llms\.txt\)/u.exec(cells[0]);
+    if (!link) continue;
+    const label = link[1];
+    // The index packs both currencies into one cell; the model page has the
+    // separate columns, so the index only provides the slug and a fallback.
+    const input = parseUsdCell(cells[1] ?? "");
+    const output = parseUsdCell(cells[3] ?? "");
+    const inputEur = parseEurCell(cells[1] ?? "");
+    const outputEur = parseEurCell(cells[3] ?? "");
+    index.set(link[2], {
+      slug: link[2],
+      label,
+      usd: input !== null && output !== null ? { input, cacheRead: 0, output } : null,
+      eur: inputEur !== null && outputEur !== null ? { input: inputEur, cacheRead: 0, output: outputEur } : null,
+    });
+  }
+  return index;
+}
+
+function normalize(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, " ")
+    .trim();
+}
+
+/** Candidate docs slugs for an API entry: its own ID first, then the label match. */
+function slugCandidates(entry: CatalogEntry, index: PricingIndex): string[] {
+  const candidates = [entry.id];
+  const wanted = [normalize(entry.name), normalize(entry.description)].filter((text) => text.length > 0);
+  for (const [slug, { label }] of index) {
+    const normalizedLabel = normalize(label);
+    if (wanted.some((text) => text === normalizedLabel || text.startsWith(`${normalizedLabel} `)))
+      candidates.push(slug);
+  }
+  return [...new Set(candidates)];
+}
+
+async function readText(fetchLike: FetchLike, url: string, apiKey?: string): Promise<string | null> {
+  try {
+    const response = await fetchLike(url, {
+      headers: {
+        accept: "text/plain, application/json",
+        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+      },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!response.ok) return null;
+    return await response.text();
+  } catch {
+    return null;
+  }
+}
+
+async function readDocsPage(
+  fetchLike: FetchLike,
+  entry: CatalogEntry,
+  index: PricingIndex,
+): Promise<DocsModelPage | null> {
+  for (const slug of slugCandidates(entry, index)) {
+    const text = await readText(fetchLike, MISTRAL_DOCS_MODEL_URL(slug));
+    if (text === null) continue;
+    const page = parseDocsModelPage(text);
+    // Only trust a page that lists this exact API model ID.
+    if (page.ids.some((id) => id === entry.id)) return page;
+  }
+  return null;
+}
+
+function modelFromEntry(entry: CatalogEntry, page: DocsModelPage | null): DiscoveredModel {
+  const rates = page?.usd;
+  return {
+    id: entry.id,
+    name: entry.name,
+    api: "mistral-conversations",
+    provider: "mistral",
+    baseUrl: "https://api.mistral.ai",
+    reasoning: entry.reasoning,
+    ...(entry.reasoning ? { thinkingLevelMap: thinkingLevelMap(entry.efforts, entry.reasoning) } : {}),
+    input: entry.vision ? ["text", "image"] : ["text"],
+    // The plan covers the tokens; these rates are the pay-as-you-go reference
+    // Pi's cost display uses, so they stay zero when Mistral publishes none.
+    cost: {
+      input: rates?.input ?? 0,
+      output: rates?.output ?? 0,
+      cacheRead: rates?.cacheRead ?? 0,
+      cacheWrite: 0,
+    },
+    contextWindow: entry.contextWindow ?? DEFAULT_MAX_TOKENS,
+    maxTokens: page?.maxTokens ?? Math.min(entry.contextWindow ?? DEFAULT_MAX_TOKENS, DEFAULT_MAX_TOKENS),
+  };
+}
+
+/**
+ * The models Mistral serves that Pi does not list, with the rates and output
+ * caps its documentation publishes. Returns null when the catalog read fails,
+ * so callers keep whatever they already had.
+ *
+ * Mistral serves one model under several names and its `aliases` list them all,
+ * so the entries are grouped and each group contributes at most one model: Pi
+ * already covering one name in a group means the whole model is covered.
+ */
+export async function fetchMistralCatalog(
+  fetchLike: FetchLike,
+  apiKey: string,
+  options: { knownIds: ReadonlySet<string>; excludedIds?: ReadonlySet<string>; now: number },
+): Promise<CatalogCache | null> {
+  const catalogText = await readText(fetchLike, MISTRAL_MODELS_URL, apiKey);
+  if (catalogText === null) return null;
+  const payload = parseJson(catalogText);
+  if (!isRecord(payload) || !Array.isArray(payload.data)) return null;
+
+  const entries = payload.data.map(parseCatalogEntry).filter((entry): entry is CatalogEntry => entry !== null);
+  const excluded = options.excludedIds ?? new Set<string>();
+  const wanted = aliasGroups(entries.filter((entry) => entry.chat && !entry.deprecated))
+    .filter((group) => group.members.length > 0)
+    .filter((group) => ![...group.names].some((name) => options.knownIds.has(name) || excluded.has(name)))
+    .map((group) => group.members);
+  if (wanted.length === 0) return { version: 1, fetchedAt: options.now, models: [], euroPrices: {} };
+
+  const indexText = await readText(fetchLike, MISTRAL_DOCS_PRICING_URL);
+  const index = indexText === null ? new Map<string, PricingEntry>() : parsePricingIndex(indexText);
+
+  const chosen = new Map<string, { entry: CatalogEntry; page: DocsModelPage | null }>();
+  const queue = wanted.slice(0, MAX_DOCS_FETCHES);
+  const workers = Array.from({ length: Math.min(DOCS_CONCURRENCY, queue.length) }, async () => {
+    for (let group = queue.shift(); group; group = queue.shift()) {
+      const picked = await pickRepresentative(fetchLike, group, index);
+      chosen.set(picked.entry.id, picked);
+    }
+  });
+  await Promise.all(workers);
+
+  const models = [...chosen.values()].map(({ entry, page }) => modelFromEntry(entry, page));
+  const euroPrices: Record<string, PriceSet> = {};
+  for (const [id, { entry, page }] of chosen) {
+    const eur = page?.eur ?? index.get(id)?.eur ?? index.get(entry.id)?.eur ?? null;
+    if (eur) euroPrices[id] = eur;
+  }
+  return { version: 1, fetchedAt: options.now, models, euroPrices };
+}
+
+type AliasGroup = { members: CatalogEntry[]; names: Set<string> };
+
+/**
+ * Groups entries that name each other in `aliases`; the API lists them both
+ * ways. Names carry every alias, so a group counts as covered when Pi lists
+ * one of them, even if Mistral does not serve that name as its own record.
+ */
+function aliasGroups(entries: CatalogEntry[]): AliasGroup[] {
+  const parent = new Map<string, string>();
+  const ensure = (id: string): string => {
+    if (!parent.has(id)) parent.set(id, id);
+    return id;
+  };
+  const find = (id: string): string => {
+    let root = ensure(id);
+    while (parent.get(root) !== root) root = parent.get(root) ?? root;
+    return root;
+  };
+  for (const entry of entries) {
+    for (const alias of entry.aliases) {
+      const left = find(entry.id);
+      const right = find(alias);
+      if (left !== right) parent.set(left, right);
+    }
+    ensure(entry.id);
+  }
+  const groups = new Map<string, AliasGroup>();
+  for (const entry of entries) {
+    const root = find(entry.id);
+    const group = groups.get(root) ?? { members: [], names: new Set<string>() };
+    group.members.push(entry);
+    group.names.add(entry.id);
+    for (const alias of entry.aliases) group.names.add(alias);
+    groups.set(root, group);
+  }
+  return [...groups.values()];
+}
+
+/**
+ * One model per group. The docs page settles which name is canonical: Mistral
+ * lists the primary API model ID first, so `mistral-5-nano` wins over its
+ * pinned `mistral-5-0-nano` twin. Without a page, the shortest name wins, then
+ * alphabetical order, so the result never depends on response order.
+ */
+async function pickRepresentative(
+  fetchLike: FetchLike,
+  group: CatalogEntry[],
+  index: PricingIndex,
+): Promise<{ entry: CatalogEntry; page: DocsModelPage | null }> {
+  const ordered = [...group].sort((left, right) => left.id.length - right.id.length || left.id.localeCompare(right.id));
+  for (const entry of ordered) {
+    const page = await readDocsPage(fetchLike, entry, index);
+    if (!page) continue;
+    const canonicalId = page.ids.find((id) => group.some((member) => member.id === id));
+    const canonical = group.find((member) => member.id === canonicalId) ?? entry;
+    return { entry: canonical, page };
+  }
+  return { entry: ordered[0], page: null };
+}
+
+/** Euro rates of one model, or null when Mistral publishes none. */
+export function euroPriceFor(prices: Record<string, PriceSet>, modelId: string): PriceSet | null {
+  const price = prices[modelId];
+  if (!price) return null;
+  const usable = Number.isFinite(price.input) && Number.isFinite(price.output) && price.input > 0 && price.output > 0;
+  return usable ? price : null;
+}
+
+function cachePath(agentDir: string): string {
+  return join(agentDir, CATALOG_CACHE_FILE);
+}
+
+/** The cache directory Pi itself uses. */
+export function defaultAgentDir(): string {
+  return process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+}
+
+function parseCache(value: unknown): CatalogCache | null {
+  if (!isRecord(value) || value.version !== 1) return null;
+  const fetchedAt = finiteNumber(value.fetchedAt);
+  if (fetchedAt === null || !Array.isArray(value.models)) return null;
+  const models = value.models.filter(isDiscoveredModel);
+  const euroPrices: Record<string, PriceSet> = {};
+  if (isRecord(value.euroPrices)) {
+    for (const [id, price] of Object.entries(value.euroPrices)) {
+      if (!isRecord(price)) continue;
+      const input = finiteNumber(price.input);
+      const cacheRead = finiteNumber(price.cacheRead);
+      const output = finiteNumber(price.output);
+      if (input !== null && cacheRead !== null && output !== null) euroPrices[id] = { input, cacheRead, output };
+    }
+  }
+  return { version: 1, fetchedAt, models, euroPrices };
+}
+
+function isDiscoveredModel(value: unknown): value is DiscoveredModel {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    value.id.length > 0 &&
+    typeof value.name === "string" &&
+    typeof value.api === "string" &&
+    typeof value.baseUrl === "string" &&
+    typeof value.contextWindow === "number" &&
+    typeof value.maxTokens === "number"
+  );
+}
+
+/** The discovery cache, or null when absent or unreadable. */
+export function readCatalogCache(agentDir: string): CatalogCache | null {
+  try {
+    return parseCache(JSON.parse(readFileSync(cachePath(agentDir), "utf8")));
+  } catch {
+    return null;
+  }
+}
+
+/** Write the cache atomically; a failure is not worth interrupting a session. */
+export function writeCatalogCache(agentDir: string, cache: CatalogCache): void {
+  const path = cachePath(agentDir);
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    const temporary = `${path}.${process.pid}.tmp`;
+    writeFileSync(temporary, JSON.stringify(cache, null, 2));
+    renameSync(temporary, path);
+  } catch {
+    // The in-memory catalog still works for this session.
+  }
+}
+
+/** Whether a stored fetch timestamp is still inside the freshness window. */
+export function isFetchFresh(fetchedAt: number, now: number): boolean {
+  return fetchedAt > 0 && now - fetchedAt < CATALOG_CACHE_TTL_MS;
+}

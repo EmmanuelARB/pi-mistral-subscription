@@ -26,12 +26,15 @@ async function withRuntime<T>(
       catalogBaseUrl: "http://127.0.0.1:9",
     });
     if (extended) {
-      mistralSubscriptionExtension({
-        registerProvider: (id: string, config: Parameters<ModelRuntime["registerProvider"]>[1]) =>
-          runtime.registerProvider(id, config),
-        registerCommand: () => {},
-        on: () => {},
-      } as unknown as ExtensionAPI);
+      mistralSubscriptionExtension(
+        {
+          registerProvider: (id: string, config: Parameters<ModelRuntime["registerProvider"]>[1]) =>
+            runtime.registerProvider(id, config),
+          registerCommand: () => {},
+          on: () => {},
+        } as unknown as ExtensionAPI,
+        { agentDir: dir },
+      );
     }
     await runtime.refresh({ allowNetwork: false });
     return await run(runtime);

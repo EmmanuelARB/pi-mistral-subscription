@@ -61,6 +61,20 @@ test("fetchMistralBudget returns null when the budget read fails", async () => {
   assert.equal(await fetchMistralBudget(failing, "test-key"), null);
 });
 
+test("budget reads are bounded by an abort timeout", { timeout: 250 }, async () => {
+  const fetchLike: FetchLike = (_url, init) =>
+    new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (!signal) {
+        reject(new Error("missing abort signal"));
+        return;
+      }
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+
+  assert.equal(await fetchMistralBudget(fetchLike, "test-key", { timeoutMs: 5 }), null);
+});
+
 test("formatBudgetLine shows the remaining plan budget and reset date", () => {
   const budget = {
     plan: "INDIVIDUAL",

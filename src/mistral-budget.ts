@@ -9,6 +9,12 @@ const SUBSCRIPTION_URL = `${MISTRAL_BASE_URL}/v1/billing/subscription`;
 
 // Past this used fraction the extension warns that the plan budget is ending.
 export const BUDGET_LOW_THRESHOLD = 0.9;
+const REQUEST_TIMEOUT_MS = 8_000;
+
+export type BudgetReadOptions = {
+  /** Injectable for hermetic tests; defaults to eight seconds. */
+  timeoutMs?: number;
+};
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -45,9 +51,12 @@ function parseUsage(record: Record<string, unknown>): BudgetUsage | null {
   };
 }
 
-async function readJson(fetchLike: FetchLike, url: string, apiKey: string): Promise<unknown> {
+async function readJson(fetchLike: FetchLike, url: string, apiKey: string, timeoutMs: number): Promise<unknown> {
   try {
-    const response = await fetchLike(url, { headers: { Authorization: `Bearer ${apiKey}` } });
+    const response = await fetchLike(url, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
     if (!response.ok) return null;
     return await response.json();
   } catch {
@@ -60,10 +69,15 @@ async function readJson(fetchLike: FetchLike, url: string, apiKey: string): Prom
  * nothing usable. The budget read is the one that matters; a failing
  * subscription read only costs the plan name.
  */
-export async function fetchMistralBudget(fetchLike: FetchLike, apiKey: string): Promise<MistralBudget | null> {
+export async function fetchMistralBudget(
+  fetchLike: FetchLike,
+  apiKey: string,
+  options: BudgetReadOptions = {},
+): Promise<MistralBudget | null> {
+  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
   const [budgetPayload, subscriptionPayload] = await Promise.all([
-    readJson(fetchLike, BUDGET_URL, apiKey),
-    readJson(fetchLike, SUBSCRIPTION_URL, apiKey),
+    readJson(fetchLike, BUDGET_URL, apiKey, timeoutMs),
+    readJson(fetchLike, SUBSCRIPTION_URL, apiKey, timeoutMs),
   ]);
   if (!isRecord(budgetPayload)) return null;
   const vibe = isRecord(budgetPayload.vibe_budget) ? parseUsage(budgetPayload.vibe_budget) : null;

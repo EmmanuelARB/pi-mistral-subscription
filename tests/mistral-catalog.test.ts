@@ -308,6 +308,26 @@ test("an incompatible docs page rejects the refresh instead of being trusted", a
   assert.equal(cache, null);
 });
 
+test("a label-matched page for another model is ignored without blocking discovery", async () => {
+  const id = "prefix-model";
+  const fetchLike = stubFetch({
+    [MISTRAL_MODELS_URL]: JSON.stringify({
+      data: [apiEntry({ id, name: id, description: "Mistral 5 Nano derivative" })],
+    }),
+    [MISTRAL_DOCS_PRICING_URL]: pricingIndexMarkdown,
+    [MISTRAL_DOCS_MODEL_URL("mistral-5-nano")]: nanoPage,
+  });
+  const cache = await fetchMistralCatalog(fetchLike, KEY, { knownIds: new Set(), now: NOW });
+
+  assert.ok(cache);
+  assert.deepEqual(
+    cache.models.map((model) => model.id),
+    [id],
+  );
+  assert.deepEqual(cache.models[0].cost, { input: 0, cacheRead: 0, output: 0, cacheWrite: 0 });
+  assert.deepEqual(cache.euroPrices, {}, "the sibling model's rates are not reused");
+});
+
 test("a failing catalog read keeps the caller's catalog", async () => {
   for (const route of [{ status: 401 }, { status: 500 }, { body: "not json" }, { body: '{"data":"nope"}' }]) {
     const fetchLike = stubFetch({ [MISTRAL_MODELS_URL]: route });

@@ -280,10 +280,12 @@ async function readDocsPage(fetchLike: FetchLike, entry: CatalogEntry, index: Pr
       continue;
     }
     const page = parseDocsModelPage(result.text);
-    // Only trust a page that lists this exact API model ID. A successful HTTP
-    // response with another shape is an invalid read, not a missing document.
+    // Only trust a page that lists this exact API model ID. An exact-ID
+    // mismatch is invalid; a label match simply is not this model, and its
+    // prices must not leak into the discovered entry.
     if (page.ids.some((id) => id === entry.id)) return { page, failed: false, pricing: indexed ?? pricing };
-    failed = true;
+    if (slug === entry.id) failed = true;
+    else if (pricing?.slug === slug) pricing = null;
   }
   return { page: null, failed, pricing };
 }

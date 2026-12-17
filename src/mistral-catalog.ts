@@ -1,9 +1,8 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 import type { Api, Model } from "@earendil-works/pi-ai";
-import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 
 import { isRecord } from "./type-guards.ts";
 
@@ -447,7 +446,7 @@ function cachePath(agentDir: string): string {
 
 /** The cache directory Pi itself uses. */
 export function defaultAgentDir(): string {
-  return process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+  return getAgentDir();
 }
 
 const DISCOVERED_MODEL_KEYS = new Set([

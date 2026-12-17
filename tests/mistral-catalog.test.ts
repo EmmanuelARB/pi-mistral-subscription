@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -13,6 +13,7 @@ import {
   type CatalogCache,
   DEFAULT_MAX_TOKENS,
   type DiscoveredModel,
+  defaultAgentDir,
   euroPriceFor,
   type FetchLike,
   fetchMistralCatalog,
@@ -484,6 +485,19 @@ test("the cache round-trips, rejects junk and expires after a day", async () => 
     assert.equal(isFetchFresh(NOW, NOW - 1), false, "a future timestamp is not fresh");
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the default agent directory mirrors Pi's environment handling", () => {
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  try {
+    process.env.PI_CODING_AGENT_DIR = "~/pi-agent";
+    assert.equal(defaultAgentDir(), join(homedir(), "pi-agent"));
+    process.env.PI_CODING_AGENT_DIR = "";
+    assert.equal(defaultAgentDir(), join(homedir(), ".pi", "agent"));
+  } finally {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
   }
 });
 

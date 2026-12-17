@@ -139,7 +139,7 @@ function parseEurCell(cell: string): number | null {
   return match ? Number(match[1]) : null;
 }
 
-function priceSet(rows: Map<string, string[]>): { usd: PriceSet; eur: PriceSet } | null {
+function priceSet(rows: Map<string, string[]>): { usd: PriceSet | null; eur: PriceSet | null } {
   const read = (label: string, key: "usd" | "eur"): number | null => {
     const cells = rows.get(label);
     if (!cells) return null;
@@ -147,17 +147,15 @@ function priceSet(rows: Map<string, string[]>): { usd: PriceSet; eur: PriceSet }
   };
   const usd = { input: read("input", "usd"), cacheRead: read("cached input", "usd"), output: read("output", "usd") };
   const eur = { input: read("input", "eur"), cacheRead: read("cached input", "eur"), output: read("output", "eur") };
-  const complete = (set: Record<string, number | null>) =>
-    set.input !== null && set.output !== null
-      ? ({ input: set.input, cacheRead: set.cacheRead ?? 0, output: set.output } as PriceSet)
-      : null;
-  const usdSet = complete(usd);
-  const eurSet = complete(eur);
-  if (!usdSet && !eurSet) return null;
-  return { usd: usdSet ?? { input: 0, cacheRead: 0, output: 0 }, eur: eurSet ?? { input: 0, cacheRead: 0, output: 0 } };
+  const complete = (set: Record<string, number | null>): PriceSet | null => {
+    const { input, cacheRead, output } = set;
+    if (!nonNegativeNumber(input) || !nonNegativeNumber(cacheRead) || !nonNegativeNumber(output)) return null;
+    return { input, cacheRead, output };
+  };
+  return { usd: complete(usd), eur: complete(eur) };
 }
 
-function pricingRows(markdown: string): Map<string, string[]> {
+function pricingRows(markdown: string): Map<string, string[]> | null {
   const rows = new Map<string, string[]>();
   for (const line of markdown.split("\n")) {
     if (!line.startsWith("|")) continue;
@@ -167,6 +165,7 @@ function pricingRows(markdown: string): Map<string, string[]> {
     if (body.length < 2) continue;
     const label = body[0].toLowerCase();
     if (label === "type" || label === "---") continue;
+    if (rows.has(label)) return null;
     rows.set(label, body);
   }
   return rows;
@@ -177,12 +176,14 @@ export function parseDocsModelPage(markdown: string): DocsModelPage {
   const idsMatch = /API model IDs:\*\*(.*)/u.exec(markdown);
   const ids = idsMatch ? [...idsMatch[1].matchAll(/`([^`]+)`/gu)].map((match) => match[1]) : [];
   const maxTokensMatch = /Max output tokens:\*\*(.*)/u.exec(markdown);
-  const prices = priceSet(pricingRows(markdown));
+  const rows = pricingRows(markdown);
+  if (!rows) return { ids: [], maxTokens: null, usd: null, eur: null };
+  const prices = priceSet(rows);
   return {
     ids,
     maxTokens: maxTokensMatch ? parseTokenCount(maxTokensMatch[1]) : null,
-    usd: prices?.usd ?? null,
-    eur: prices?.eur ?? null,
+    usd: prices.usd,
+    eur: prices.eur,
   };
 }
 
@@ -205,14 +206,19 @@ export function parsePricingIndex(markdown: string): PricingIndex {
     // The index packs both currencies into one cell; the model page has the
     // separate columns, so the index only provides the slug and a fallback.
     const input = parseUsdCell(cells[1] ?? "");
+    const cacheRead = parseUsdCell(cells[2] ?? "");
     const output = parseUsdCell(cells[3] ?? "");
     const inputEur = parseEurCell(cells[1] ?? "");
+    const cacheReadEur = parseEurCell(cells[2] ?? "");
     const outputEur = parseEurCell(cells[3] ?? "");
     index.set(link[2], {
       slug: link[2],
       label,
-      usd: input !== null && output !== null ? { input, cacheRead: 0, output } : null,
-      eur: inputEur !== null && outputEur !== null ? { input: inputEur, cacheRead: 0, output: outputEur } : null,
+      usd: input !== null && cacheRead !== null && output !== null ? { input, cacheRead, output } : null,
+      eur:
+        inputEur !== null && cacheReadEur !== null && outputEur !== null
+          ? { input: inputEur, cacheRead: cacheReadEur, output: outputEur }
+          : null,
     });
   }
   return index;
@@ -260,11 +266,14 @@ function isTransientFailure(result: TextReadResult): boolean {
   return result.text === null && result.status !== 404;
 }
 
-type DocsPageResult = { page: DocsModelPage | null; failed: boolean };
+type DocsPageResult = { page: DocsModelPage | null; failed: boolean; pricing: PricingEntry | null };
 
 async function readDocsPage(fetchLike: FetchLike, entry: CatalogEntry, index: PricingIndex): Promise<DocsPageResult> {
   let failed = false;
+  let pricing: PricingEntry | null = null;
   for (const slug of slugCandidates(entry, index)) {
+    const indexed = index.get(slug);
+    if (indexed && !pricing) pricing = indexed;
     const result = await readText(fetchLike, MISTRAL_DOCS_MODEL_URL(slug));
     if (result.text === null) {
       if (isTransientFailure(result)) failed = true;
@@ -273,14 +282,18 @@ async function readDocsPage(fetchLike: FetchLike, entry: CatalogEntry, index: Pr
     const page = parseDocsModelPage(result.text);
     // Only trust a page that lists this exact API model ID. A successful HTTP
     // response with another shape is an invalid read, not a missing document.
-    if (page.ids.some((id) => id === entry.id)) return { page, failed: false };
+    if (page.ids.some((id) => id === entry.id)) return { page, failed: false, pricing: indexed ?? pricing };
     failed = true;
   }
-  return { page: null, failed };
+  return { page: null, failed, pricing };
 }
 
-function modelFromEntry(entry: CatalogEntry, page: DocsModelPage | null): DiscoveredModel | null {
-  const rates = page?.usd;
+function modelFromEntry(
+  entry: CatalogEntry,
+  page: DocsModelPage | null,
+  pricing: PricingEntry | null,
+): DiscoveredModel | null {
+  const rates = page?.usd ?? pricing?.usd ?? null;
   const contextWindow = entry.contextWindow;
   // Pi requires both limits. Never invent a context window when the API omits
   // it, and never let a documentation output cap exceed the API context.
@@ -342,7 +355,10 @@ export async function fetchMistralCatalog(
   if (isTransientFailure(indexResult)) return null;
   const index = indexResult.text === null ? new Map<string, PricingEntry>() : parsePricingIndex(indexResult.text);
 
-  const chosen = new Map<string, { entry: CatalogEntry; page: DocsModelPage | null; failed: boolean }>();
+  const chosen = new Map<
+    string,
+    { entry: CatalogEntry; page: DocsModelPage | null; failed: boolean; pricing: PricingEntry | null }
+  >();
   const queue = wanted;
   const workers = Array.from({ length: Math.min(DOCS_CONCURRENCY, queue.length) }, async () => {
     for (let group = queue.shift(); group; group = queue.shift()) {
@@ -357,14 +373,14 @@ export async function fetchMistralCatalog(
   if ([...chosen.values()].some(({ failed }) => failed)) return null;
 
   const models = [...chosen.values()]
-    .map(({ entry, page }) => modelFromEntry(entry, page))
+    .map(({ entry, page, pricing }) => modelFromEntry(entry, page, pricing))
     .filter((model): model is DiscoveredModel => model !== null);
   if (chosen.size > 0 && models.length === 0) return null;
   const euroPrices: Record<string, PriceSet> = {};
   const modelIds = new Set(models.map((model) => model.id));
-  for (const [id, { entry, page }] of chosen) {
+  for (const [id, { entry, page, pricing }] of chosen) {
     if (!modelIds.has(id)) continue;
-    const eur = page?.eur ?? index.get(id)?.eur ?? index.get(entry.id)?.eur ?? null;
+    const eur = page?.eur ?? pricing?.eur ?? index.get(id)?.eur ?? index.get(entry.id)?.eur ?? null;
     if (eur) euroPrices[id] = eur;
   }
   return { version: 1, fetchedAt: options.now, models, euroPrices };
@@ -418,18 +434,20 @@ async function pickRepresentative(
   fetchLike: FetchLike,
   group: CatalogEntry[],
   index: PricingIndex,
-): Promise<{ entry: CatalogEntry; page: DocsModelPage | null; failed: boolean }> {
+): Promise<{ entry: CatalogEntry; page: DocsModelPage | null; failed: boolean; pricing: PricingEntry | null }> {
   const ordered = [...group].sort((left, right) => left.id.length - right.id.length || left.id.localeCompare(right.id));
   let failed = false;
+  let pricing: PricingEntry | null = null;
   for (const entry of ordered) {
     const result = await readDocsPage(fetchLike, entry, index);
     if (result.failed) failed = true;
+    if (result.pricing && !pricing) pricing = result.pricing;
     if (!result.page) continue;
     const canonicalId = result.page.ids.find((id) => group.some((member) => member.id === id));
     const canonical = group.find((member) => member.id === canonicalId) ?? entry;
-    return { entry: canonical, page: result.page, failed: false };
+    return { entry: canonical, page: result.page, failed: false, pricing: result.pricing ?? pricing };
   }
-  return { entry: ordered[0], page: null, failed };
+  return { entry: ordered[0], page: null, failed, pricing };
 }
 
 /** Euro rates of one model, or null when Mistral publishes none. */

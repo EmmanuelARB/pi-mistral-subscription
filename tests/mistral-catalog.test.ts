@@ -170,7 +170,8 @@ test("a docs page yields its API IDs, output cap and both currencies", () => {
   assert.deepEqual(page.eur, { input: 0.0892, cacheRead: 0.0106, output: 0.255 });
 
   const partial = parseDocsModelPage(deepseekPage);
-  assert.deepEqual(partial.usd, { input: 0.3, cacheRead: 0, output: 1.2 }, "an absent cached row reads as zero");
+  assert.equal(partial.usd, null, "an absent cached rate does not become a free rate");
+  assert.equal(partial.eur, null);
 
   assert.deepEqual(parseDocsModelPage("# Nothing here").ids, []);
   assert.equal(parseDocsModelPage("# Nothing here").usd, null);
@@ -182,8 +183,15 @@ test("the pricing index maps labels to page slugs", () => {
   const nano = index.get("mistral-5-nano");
   assert.ok(nano);
   assert.equal(nano.label, "Mistral 5 Nano");
-  assert.deepEqual(nano.usd, { input: 0.105, cacheRead: 0, output: 0.3 });
-  assert.deepEqual(nano.eur, { input: 0.0892, cacheRead: 0, output: 0.255 });
+  assert.deepEqual(nano.usd, { input: 0.105, cacheRead: 0.0125, output: 0.3 });
+  assert.deepEqual(nano.eur, { input: 0.0892, cacheRead: 0.0106, output: 0.255 });
+});
+
+test("ambiguous pricing tables are rejected", () => {
+  const page = parseDocsModelPage(`${nanoPage}\n${nanoPage}`);
+  assert.deepEqual(page.ids, []);
+  assert.equal(page.usd, null);
+  assert.equal(page.eur, null);
 });
 
 test("the catalog adds only what Pi does not list, with docs metadata", async () => {
@@ -243,6 +251,29 @@ test("a model whose ID is not its docs slug resolves through the pricing index",
   assert.equal(model.maxTokens, 131_072, "128K from the docs page found by label");
   assert.equal(model.cost.input, 0.3);
   assert.equal(model.thinkingLevelMap?.off, "none");
+});
+
+test("the pricing index fallback uses the matched docs slug", async () => {
+  const id = "deepseek-v4-1-flash-1017";
+  const fetchLike = stubFetch({
+    [MISTRAL_MODELS_URL]: JSON.stringify({
+      data: [
+        apiEntry({
+          id,
+          name: id,
+          description: "DeepSeek V4.1 Flash 1017 with a 1M context limit",
+          capabilities: { completion_chat: true, reasoning: true, vision: true },
+          reasoning_efforts: ["none", "low", "high", "xhigh", "max"],
+        }),
+      ],
+    }),
+    [MISTRAL_DOCS_PRICING_URL]: pricingIndexMarkdown,
+  });
+  const cache = await fetchMistralCatalog(fetchLike, KEY, { knownIds: new Set(), now: NOW });
+
+  assert.ok(cache);
+  assert.deepEqual(cache.models[0].cost, { input: 0.3, cacheRead: 0.007, output: 1.2, cacheWrite: 0 });
+  assert.deepEqual(cache.euroPrices[id], { input: 0.255, cacheRead: 0.006, output: 1.02 });
 });
 
 test("an undocumented model is added with the conservative defaults", async () => {

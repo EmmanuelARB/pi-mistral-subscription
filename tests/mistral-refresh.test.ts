@@ -13,6 +13,7 @@ import {
   type CatalogCache,
   type DiscoveredModel,
   type FetchLike,
+  MISTRAL_DOCS_PRICING_URL,
   MISTRAL_MODELS_URL,
   readCatalogCache,
   writeCatalogCache,
@@ -101,6 +102,19 @@ function apiEntry(id: string) {
   };
 }
 
+async function startSession(handlers: Map<string, Handler>, ctx: ExtensionContext): Promise<void> {
+  const sessionStart = handlers.get("session_start");
+  assert.ok(sessionStart);
+  const previousOffline = process.env.PI_OFFLINE;
+  delete process.env.PI_OFFLINE;
+  try {
+    await sessionStart({}, ctx);
+  } finally {
+    if (previousOffline === undefined) delete process.env.PI_OFFLINE;
+    else process.env.PI_OFFLINE = previousOffline;
+  }
+}
+
 test("a catalog refresh preserves earlier discoveries in memory and on disk", async () => {
   const oldId = "eval-old-model";
   const newId = "eval-new-model";
@@ -117,21 +131,41 @@ test("a catalog refresh preserves earlier discoveries in memory and on disk", as
         .filter((model) => model.provider === MISTRAL_PROVIDER_ID)
         .map((model) => model.id);
     assert.ok(ids().includes(oldId), "the cached model is visible before refresh");
-    const sessionStart = handlers.get("session_start");
-    assert.ok(sessionStart);
-    const previousOffline = process.env.PI_OFFLINE;
-    delete process.env.PI_OFFLINE;
-    try {
-      await sessionStart({}, ctx);
-    } finally {
-      if (previousOffline === undefined) delete process.env.PI_OFFLINE;
-      else process.env.PI_OFFLINE = previousOffline;
-    }
+    await startSession(handlers, ctx);
     await runtime.refresh({ allowNetwork: false });
 
     assert.ok(ids().includes(oldId), "the previous discovery survives refresh");
     assert.ok(ids().includes(newId), "the new discovery is added");
     const stored = readCatalogCache(agentDir);
     assert.deepEqual(new Set(stored?.models.map((model) => model.id)), new Set([oldId, newId]));
+  });
+});
+
+test("a transient docs failure leaves the previous cache untouched", async () => {
+  const oldId = "eval-old-model";
+  const previous = {
+    ...discovered(oldId),
+    maxTokens: 777,
+    cost: { input: 1.25, output: 2.5, cacheRead: 0.5, cacheWrite: 0 },
+  };
+  const cache: CatalogCache = {
+    version: 1,
+    fetchedAt: 1,
+    models: [previous],
+    euroPrices: { [oldId]: { input: 1, cacheRead: 0.5, output: 2 } },
+  };
+  const fetchLike: FetchLike = async (url) => {
+    if (url === MISTRAL_MODELS_URL) return Response.json({ data: [apiEntry(oldId)] });
+    if (url === MISTRAL_DOCS_PRICING_URL) return new Response("unavailable", { status: 500 });
+    return new Response("not found", { status: 404 });
+  };
+
+  await withHarness(cache, fetchLike, async ({ handlers, ctx, agentDir }) => {
+    await startSession(handlers, ctx);
+    const stored = readCatalogCache(agentDir);
+    assert.equal(stored?.fetchedAt, 1, "a failed refresh does not become fresh");
+    assert.equal(stored?.models[0]?.maxTokens, 777, "the previous output limit is retained");
+    assert.deepEqual(stored?.models[0]?.cost, previous.cost);
+    assert.deepEqual(stored?.euroPrices, cache.euroPrices);
   });
 });

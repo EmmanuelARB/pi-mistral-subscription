@@ -237,7 +237,9 @@ function slugCandidates(entry: CatalogEntry, index: PricingIndex): string[] {
   return [...new Set(candidates)];
 }
 
-async function readText(fetchLike: FetchLike, url: string, apiKey?: string): Promise<string | null> {
+type TextReadResult = { text: string | null; status: number | null };
+
+async function readText(fetchLike: FetchLike, url: string, apiKey?: string): Promise<TextReadResult> {
   try {
     const response = await fetchLike(url, {
       headers: {
@@ -246,26 +248,33 @@ async function readText(fetchLike: FetchLike, url: string, apiKey?: string): Pro
       },
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    if (!response.ok) return null;
-    return await response.text();
+    if (!response.ok) return { text: null, status: response.status };
+    return { text: await response.text(), status: response.status };
   } catch {
-    return null;
+    return { text: null, status: null };
   }
 }
 
-async function readDocsPage(
-  fetchLike: FetchLike,
-  entry: CatalogEntry,
-  index: PricingIndex,
-): Promise<DocsModelPage | null> {
+/** A missing document is usable as a default; a transient read failure is not. */
+function isTransientFailure(result: TextReadResult): boolean {
+  return result.text === null && result.status !== 404;
+}
+
+type DocsPageResult = { page: DocsModelPage | null; failed: boolean };
+
+async function readDocsPage(fetchLike: FetchLike, entry: CatalogEntry, index: PricingIndex): Promise<DocsPageResult> {
+  let failed = false;
   for (const slug of slugCandidates(entry, index)) {
-    const text = await readText(fetchLike, MISTRAL_DOCS_MODEL_URL(slug));
-    if (text === null) continue;
-    const page = parseDocsModelPage(text);
+    const result = await readText(fetchLike, MISTRAL_DOCS_MODEL_URL(slug));
+    if (result.text === null) {
+      if (isTransientFailure(result)) failed = true;
+      continue;
+    }
+    const page = parseDocsModelPage(result.text);
     // Only trust a page that lists this exact API model ID.
-    if (page.ids.some((id) => id === entry.id)) return page;
+    if (page.ids.some((id) => id === entry.id)) return { page, failed: false };
   }
-  return null;
+  return { page: null, failed };
 }
 
 function modelFromEntry(entry: CatalogEntry, page: DocsModelPage | null): DiscoveredModel {
@@ -294,8 +303,8 @@ function modelFromEntry(entry: CatalogEntry, page: DocsModelPage | null): Discov
 
 /**
  * The models Mistral serves that Pi does not list, with the rates and output
- * caps its documentation publishes. Returns null when the catalog read fails,
- * so callers keep whatever they already had.
+ * caps its documentation publishes. Returns null when the catalog or a
+ * transient documentation read fails, so callers keep whatever they already had.
  *
  * Mistral serves one model under several names and its `aliases` list them all,
  * so the entries are grouped and each group contributes at most one model: Pi
@@ -306,9 +315,9 @@ export async function fetchMistralCatalog(
   apiKey: string,
   options: { knownIds: ReadonlySet<string>; excludedIds?: ReadonlySet<string>; now: number },
 ): Promise<CatalogCache | null> {
-  const catalogText = await readText(fetchLike, MISTRAL_MODELS_URL, apiKey);
-  if (catalogText === null) return null;
-  const payload = parseJson(catalogText);
+  const catalogResult = await readText(fetchLike, MISTRAL_MODELS_URL, apiKey);
+  if (catalogResult.text === null) return null;
+  const payload = parseJson(catalogResult.text);
   if (!isRecord(payload) || !Array.isArray(payload.data)) return null;
 
   const entries = payload.data.map(parseCatalogEntry).filter((entry): entry is CatalogEntry => entry !== null);
@@ -319,10 +328,11 @@ export async function fetchMistralCatalog(
     .map((group) => group.members);
   if (wanted.length === 0) return { version: 1, fetchedAt: options.now, models: [], euroPrices: {} };
 
-  const indexText = await readText(fetchLike, MISTRAL_DOCS_PRICING_URL);
-  const index = indexText === null ? new Map<string, PricingEntry>() : parsePricingIndex(indexText);
+  const indexResult = await readText(fetchLike, MISTRAL_DOCS_PRICING_URL);
+  if (isTransientFailure(indexResult)) return null;
+  const index = indexResult.text === null ? new Map<string, PricingEntry>() : parsePricingIndex(indexResult.text);
 
-  const chosen = new Map<string, { entry: CatalogEntry; page: DocsModelPage | null }>();
+  const chosen = new Map<string, { entry: CatalogEntry; page: DocsModelPage | null; failed: boolean }>();
   const queue = wanted.slice(0, MAX_DOCS_FETCHES);
   const workers = Array.from({ length: Math.min(DOCS_CONCURRENCY, queue.length) }, async () => {
     for (let group = queue.shift(); group; group = queue.shift()) {
@@ -331,6 +341,10 @@ export async function fetchMistralCatalog(
     }
   });
   await Promise.all(workers);
+  // Do not replace a good cache with a partially refreshed one when any docs
+  // read failed transiently. Confirmed 404 pages still use the documented
+  // defaults and do not set `failed`.
+  if ([...chosen.values()].some(({ failed }) => failed)) return null;
 
   const models = [...chosen.values()].map(({ entry, page }) => modelFromEntry(entry, page));
   const euroPrices: Record<string, PriceSet> = {};
@@ -389,16 +403,18 @@ async function pickRepresentative(
   fetchLike: FetchLike,
   group: CatalogEntry[],
   index: PricingIndex,
-): Promise<{ entry: CatalogEntry; page: DocsModelPage | null }> {
+): Promise<{ entry: CatalogEntry; page: DocsModelPage | null; failed: boolean }> {
   const ordered = [...group].sort((left, right) => left.id.length - right.id.length || left.id.localeCompare(right.id));
+  let failed = false;
   for (const entry of ordered) {
-    const page = await readDocsPage(fetchLike, entry, index);
-    if (!page) continue;
-    const canonicalId = page.ids.find((id) => group.some((member) => member.id === id));
+    const result = await readDocsPage(fetchLike, entry, index);
+    if (result.failed) failed = true;
+    if (!result.page) continue;
+    const canonicalId = result.page.ids.find((id) => group.some((member) => member.id === id));
     const canonical = group.find((member) => member.id === canonicalId) ?? entry;
-    return { entry: canonical, page };
+    return { entry: canonical, page: result.page, failed: false };
   }
-  return { entry: ordered[0], page: null };
+  return { entry: ordered[0], page: null, failed };
 }
 
 /** Euro rates of one model, or null when Mistral publishes none. */

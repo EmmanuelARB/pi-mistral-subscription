@@ -283,6 +283,25 @@ test("a failing catalog read keeps the caller's catalog", async () => {
   assert.equal(await fetchMistralCatalog(throwing, KEY, { knownIds: new Set(), now: NOW }), null);
 });
 
+test("transient documentation failures reject the refresh", async () => {
+  const catalog = JSON.stringify({ data: [apiEntry({ id: "mystery-model" })] });
+  const cases: Record<string, Route>[] = [
+    {
+      [MISTRAL_MODELS_URL]: catalog,
+      [MISTRAL_DOCS_PRICING_URL]: { status: 500 },
+    },
+    {
+      [MISTRAL_MODELS_URL]: catalog,
+      [MISTRAL_DOCS_PRICING_URL]: pricingIndexMarkdown,
+      [MISTRAL_DOCS_MODEL_URL("mystery-model")]: { status: 503 },
+    },
+  ];
+  for (const routes of cases) {
+    const fetchLike = stubFetch(routes);
+    assert.equal(await fetchMistralCatalog(fetchLike, KEY, { knownIds: new Set(), now: NOW }), null);
+  }
+});
+
 test("an empty delta is a successful read", async () => {
   const fetchLike = stubFetch({
     [MISTRAL_MODELS_URL]: JSON.stringify({ object: "list", data: [apiEntry({ id: "mistral-small-latest" })] }),

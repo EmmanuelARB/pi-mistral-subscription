@@ -177,6 +177,15 @@ test("Pi's own payload hook runs first and its replacement keeps the metadata", 
   assert.deepEqual(payload.metadata, { session_id: "kept", ...ATTRIBUTION_METADATA });
 });
 
+test("an undefined payload-hook result preserves the original payload", async () => {
+  const streamSimple = mistralTransport(() => true);
+  const payload = await requestPayload(streamSimple, MISTRAL_PROVIDER_ID, {
+    onPayload: async () => undefined,
+  });
+  assert.equal(payload.model, "mistral-medium-3.5");
+  assert.deepEqual(payload.metadata, ATTRIBUTION_METADATA);
+});
+
 test("the extension rechecks sign-in for every request", async () => {
   const { registrations, handlers } = registerExtension();
   const sessionStart = handlers.get("session_start");

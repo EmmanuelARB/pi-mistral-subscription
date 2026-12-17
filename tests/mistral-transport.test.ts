@@ -67,13 +67,28 @@ function registerExtension(): {
 } {
   const registrations = new Map<string, ProviderConfig>();
   const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void>>();
+  const pending: Promise<void>[] = [];
+  const flush = async () => {
+    while (pending.length > 0) await Promise.all(pending.splice(0));
+  };
   mistralSubscriptionExtension(
     {
       registerProvider: (id: string, config: ProviderConfig) => registrations.set(id, config),
       registerCommand: () => {},
-      on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void>) => handlers.set(event, handler),
+      on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void>) =>
+        handlers.set(event, async (event, ctx) => {
+          await handler(event, ctx);
+          await flush();
+        }),
     } as unknown as ExtensionAPI,
-    { agentDir: TEST_AGENT_DIR },
+    {
+      agentDir: TEST_AGENT_DIR,
+      schedule: (task) => {
+        const promise = Promise.resolve().then(task);
+        pending.push(promise);
+        void promise.catch(() => {});
+      },
+    },
   );
   return { registrations, handlers };
 }

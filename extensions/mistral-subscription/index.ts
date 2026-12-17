@@ -56,6 +56,8 @@ export type MistralSubscriptionDependencies = {
   now?: () => number;
   /** Injected by tests; defaults to Pi's agent directory. */
   agentDir?: string;
+  /** Injectable task scheduler; production work is tracked and fire-and-forget. */
+  schedule?: (task: () => Promise<void>) => void;
 };
 
 export default function mistralSubscriptionExtension(
@@ -65,6 +67,16 @@ export default function mistralSubscriptionExtension(
   const fetchLike: FetchLike = dependencies.fetch ?? globalThis.fetch.bind(globalThis);
   const now: () => number = dependencies.now ?? Date.now;
   const agentDir = dependencies.agentDir ?? defaultAgentDir();
+  const backgroundTasks = new Set<Promise<void>>();
+  const scheduleBackground =
+    dependencies.schedule ??
+    ((task: () => Promise<void>) => {
+      const promise = Promise.resolve()
+        .then(task)
+        .catch(() => {})
+        .finally(() => backgroundTasks.delete(promise));
+      backgroundTasks.add(promise);
+    });
   // Models Mistral serves beyond Pi's catalog, from the last successful read.
   // Only a browser sign-in reaches them: `oauth.modifyModels` is the hook Pi
   // runs with a stored OAuth credential, so API-key use of `mistral` keeps
@@ -244,27 +256,29 @@ export default function mistralSubscriptionExtension(
     }
   }
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", (_event, ctx) => {
     warnIfDeprecated(ctx.model, ctx);
     rememberContext(ctx);
     resetBudgetState();
-    await refreshCatalog(ctx);
-    await showBudgetStatus(ctx, { force: true });
+    scheduleBackground(() => refreshCatalog(ctx));
+    scheduleBackground(() => showBudgetStatus(ctx, { force: true }));
   });
-  pi.on("model_select", async (event, ctx) => {
+  pi.on("model_select", (event, ctx) => {
     warnIfDeprecated(event.model, ctx);
     rememberContext(ctx);
-    await refreshCatalog(ctx);
+    scheduleBackground(() => refreshCatalog(ctx));
     if (!onSubscription(event.model, ctx)) {
       ctx.ui.setStatus(BUDGET_STATUS_KEY, undefined);
+    } else {
+      scheduleBackground(() => showBudgetStatus(ctx));
     }
   });
-  // Turn ends move the plan budget, so this is the natural refresh point. The
-  // cache keeps it to one free read per TTL window.
-  pi.on("turn_end", async (_event, ctx) => {
+  // Network refreshes never hold up the UI. Positive and negative caches bound
+  // their frequency, and the scheduler contains any unexpected failure.
+  pi.on("turn_end", (_event, ctx) => {
     rememberContext(ctx);
-    await refreshCatalog(ctx);
-    await showBudgetStatus(ctx);
+    scheduleBackground(() => refreshCatalog(ctx));
+    scheduleBackground(() => showBudgetStatus(ctx));
   });
 
   pi.registerCommand("mistral-subscription-status", {

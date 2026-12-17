@@ -31,11 +31,13 @@ type Harness = {
   ctx: ExtensionContext;
   agentDir: string;
   clock: { at: number };
+  flush: () => Promise<void>;
 };
 
 type HarnessOptions = {
   credentials?: Record<string, unknown>;
   clock?: { at: number };
+  autoFlush?: boolean;
 };
 
 async function withHarness<T>(
@@ -56,14 +58,31 @@ async function withHarness<T>(
       refreshOnCreate: false,
     });
     const handlers = new Map<string, Handler>();
+    const pending: Promise<void>[] = [];
+    const flush = async () => {
+      while (pending.length > 0) await Promise.all(pending.splice(0));
+    };
     mistralSubscriptionExtension(
       {
         registerProvider: (id: string, config: Parameters<ModelRuntime["registerProvider"]>[1]) =>
           runtime.registerProvider(id, config),
         registerCommand: () => {},
-        on: (event: string, handler: Handler) => handlers.set(event, handler),
+        on: (event: string, handler: Handler) =>
+          handlers.set(event, async (event, ctx) => {
+            await handler(event, ctx);
+            if (options.autoFlush ?? true) await flush();
+          }),
       } as unknown as ExtensionAPI,
-      { agentDir, fetch: fetchLike, now: () => clock.at },
+      {
+        agentDir,
+        fetch: fetchLike,
+        now: () => clock.at,
+        schedule: (task) => {
+          const promise = Promise.resolve().then(task);
+          pending.push(promise);
+          void promise.catch(() => {});
+        },
+      },
     );
     await runtime.refresh({ allowNetwork: false });
     const ctx = {
@@ -76,7 +95,7 @@ async function withHarness<T>(
       hasUI: false,
       ui: { notify: () => {}, setStatus: () => {} },
     } as unknown as ExtensionContext;
-    return await run({ runtime, handlers, ctx, agentDir, clock });
+    return await run({ runtime, handlers, ctx, agentDir, clock, flush });
   } finally {
     await rm(agentDir, { recursive: true, force: true });
   }
@@ -287,5 +306,34 @@ test("a second expired refresh preserves every earlier discovery", async () => {
       );
     },
     { clock },
+  );
+});
+
+test("session_start does not wait for catalog network", async () => {
+  const cache: CatalogCache = { version: 1, fetchedAt: 1, models: [], euroPrices: {} };
+  let release!: (response: Response) => void;
+  const fetchLike: FetchLike = () =>
+    new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+  await withHarness(
+    cache,
+    fetchLike,
+    async ({ handlers, ctx, flush }) => {
+      const sessionStart = handlers.get("session_start");
+      assert.ok(sessionStart);
+      let settled = false;
+      const event = sessionStart({}, ctx).then(() => {
+        settled = true;
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const settledBeforeRelease = settled;
+      assert.ok(release, "the background fetch has started");
+      release(Response.json({ data: [] }));
+      await event;
+      await flush();
+      assert.equal(settledBeforeRelease, true, "the event returned while fetch was pending");
+    },
+    { autoFlush: false },
   );
 });

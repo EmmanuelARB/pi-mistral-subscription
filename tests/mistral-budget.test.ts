@@ -160,18 +160,34 @@ function loadExtension(budget: unknown, subscription: unknown, clock: { at: numb
     notifications: [],
     fetchCount: { count: 0 },
   };
+  const pending: Promise<void>[] = [];
+  const flush = async () => {
+    while (pending.length > 0) await Promise.all(pending.splice(0));
+  };
   mistralSubscriptionExtension(
     {
       registerProvider: (id: string, config: ProviderConfig) => captured.registrations.set(id, config),
       registerCommand: (name: string, command: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) =>
         captured.commands.set(name, command),
       on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void>) =>
-        captured.handlers.set(event, handler),
+        captured.handlers.set(event, async (event, ctx) => {
+          await handler(event, ctx);
+          await flush();
+        }),
       getThinkingLevel: () => "high",
       setModel: async () => {},
       setThinkingLevel: () => {},
     } as unknown as ExtensionAPI,
-    { fetch: budgetFetch(budget, subscription, captured.fetchCount), now: () => clock.at, agentDir: TEST_AGENT_DIR },
+    {
+      fetch: budgetFetch(budget, subscription, captured.fetchCount),
+      now: () => clock.at,
+      agentDir: TEST_AGENT_DIR,
+      schedule: (task) => {
+        const promise = Promise.resolve().then(task);
+        pending.push(promise);
+        void promise.catch(() => {});
+      },
+    },
   );
   return captured;
 }

@@ -126,7 +126,9 @@ export default function mistralSubscriptionExtension(
   // reads are free platform reads, so the TTL is politeness, not cost.
   const BUDGET_STATUS_KEY = "mistral-budget";
   const BUDGET_CACHE_TTL_MS = 10 * 60 * 1000;
+  const BUDGET_RETRY_MS = 60 * 1000;
   let budgetCache: { at: number; budget: MistralBudget } | null = null;
+  let budgetRetryAt = 0;
   let lastBudgetNotification: BudgetLevel | null = null;
   function rememberContext(ctx: ExtensionContext) {
     modelRegistry = ctx.modelRegistry;
@@ -134,20 +136,29 @@ export default function mistralSubscriptionExtension(
 
   function resetBudgetState() {
     budgetCache = null;
+    budgetRetryAt = 0;
     lastBudgetNotification = null;
   }
 
   async function readBudget(ctx: ExtensionContext, { force = false } = {}): Promise<MistralBudget | null> {
     // Print and JSON modes have nowhere to show a status, and slash commands need UI anyway.
     if (process.env.PI_OFFLINE !== undefined || !ctx.hasUI || !onSubscription(ctx.model, ctx)) return null;
+    if (!force && now() < budgetRetryAt) return null;
     if (!force && budgetCache && now() - budgetCache.at < BUDGET_CACHE_TTL_MS) return budgetCache.budget;
     // The deprecated provider stores its sign-in under its own id.
     const keyProvider =
       ctx.model?.provider === MISTRAL_SUBSCRIPTION_PROVIDER_ID ? MISTRAL_SUBSCRIPTION_PROVIDER_ID : MISTRAL_PROVIDER_ID;
     const apiKey = await ctx.modelRegistry.getApiKeyForProvider(keyProvider);
-    if (!apiKey) return null;
+    if (!apiKey) {
+      budgetRetryAt = now() + BUDGET_RETRY_MS;
+      return null;
+    }
     const budget = await fetchMistralBudget(fetchLike, apiKey);
-    if (!budget) return null;
+    if (!budget) {
+      budgetRetryAt = now() + BUDGET_RETRY_MS;
+      return null;
+    }
+    budgetRetryAt = 0;
     budgetCache = { at: now(), budget };
     return budget;
   }

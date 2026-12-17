@@ -300,6 +300,23 @@ test("turn_end refreshes at most once per cache window", async () => {
   assert.equal(captured.fetchCount.count, 4, "one refresh per cache window");
 });
 
+test("failed budget reads back off between turns", async () => {
+  const clock = { at: 0 };
+  const captured = loadExtension(null, SUBSCRIPTION_PAYLOAD, clock);
+  const ctx = fakeContext(captured);
+  await captured.handlers.get("session_start")?.({ reason: "new" }, ctx);
+  assert.equal(captured.fetchCount.count, 2);
+
+  await captured.handlers.get("turn_end")?.({}, ctx);
+  clock.at = 30_000;
+  await captured.handlers.get("turn_end")?.({}, ctx);
+  assert.equal(captured.fetchCount.count, 2, "failures are not retried every turn");
+
+  clock.at = 60_000;
+  await captured.handlers.get("turn_end")?.({}, ctx);
+  assert.equal(captured.fetchCount.count, 4, "the retry window eventually expires");
+});
+
 test("the status command reports the plan budget while signed in", async () => {
   const clock = { at: 0 };
   const captured = loadExtension(BUDGET_PAYLOAD, SUBSCRIPTION_PAYLOAD, clock);

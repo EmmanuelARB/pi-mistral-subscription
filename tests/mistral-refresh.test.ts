@@ -30,16 +30,24 @@ type Harness = {
   handlers: Map<string, Handler>;
   ctx: ExtensionContext;
   agentDir: string;
+  clock: { at: number };
+};
+
+type HarnessOptions = {
+  credentials?: Record<string, unknown>;
+  clock?: { at: number };
 };
 
 async function withHarness<T>(
   cache: CatalogCache,
   fetchLike: FetchLike,
   run: (harness: Harness) => Promise<T>,
+  options: HarnessOptions = {},
 ): Promise<T> {
   const agentDir = await mkdtemp(join(tmpdir(), "pi-mistral-refresh-"));
+  const clock = options.clock ?? { at: NOW };
   try {
-    await writeFile(join(agentDir, "auth.json"), JSON.stringify({ mistral: OAUTH }));
+    await writeFile(join(agentDir, "auth.json"), JSON.stringify(options.credentials ?? { mistral: OAUTH }));
     writeCatalogCache(agentDir, cache);
     const runtime = await ModelRuntime.create({
       authPath: join(agentDir, "auth.json"),
@@ -55,7 +63,7 @@ async function withHarness<T>(
         registerCommand: () => {},
         on: (event: string, handler: Handler) => handlers.set(event, handler),
       } as unknown as ExtensionAPI,
-      { agentDir, fetch: fetchLike, now: () => NOW },
+      { agentDir, fetch: fetchLike, now: () => clock.at },
     );
     await runtime.refresh({ allowNetwork: false });
     const ctx = {
@@ -68,7 +76,7 @@ async function withHarness<T>(
       hasUI: false,
       ui: { notify: () => {}, setStatus: () => {} },
     } as unknown as ExtensionContext;
-    return await run({ runtime, handlers, ctx, agentDir });
+    return await run({ runtime, handlers, ctx, agentDir, clock });
   } finally {
     await rm(agentDir, { recursive: true, force: true });
   }
@@ -109,6 +117,19 @@ async function startSession(handlers: Map<string, Handler>, ctx: ExtensionContex
   delete process.env.PI_OFFLINE;
   try {
     await sessionStart({}, ctx);
+  } finally {
+    if (previousOffline === undefined) delete process.env.PI_OFFLINE;
+    else process.env.PI_OFFLINE = previousOffline;
+  }
+}
+
+async function endTurn(handlers: Map<string, Handler>, ctx: ExtensionContext): Promise<void> {
+  const turnEnd = handlers.get("turn_end");
+  assert.ok(turnEnd);
+  const previousOffline = process.env.PI_OFFLINE;
+  delete process.env.PI_OFFLINE;
+  try {
+    await turnEnd({}, ctx);
   } finally {
     if (previousOffline === undefined) delete process.env.PI_OFFLINE;
     else process.env.PI_OFFLINE = previousOffline;
@@ -168,4 +189,103 @@ test("a transient docs failure leaves the previous cache untouched", async () =>
     assert.deepEqual(stored?.models[0]?.cost, previous.cost);
     assert.deepEqual(stored?.euroPrices, cache.euroPrices);
   });
+});
+
+test("a fresh catalog cache makes no network request", async () => {
+  const calls: string[] = [];
+  const cache: CatalogCache = { version: 1, fetchedAt: NOW, models: [discovered("cached-model")], euroPrices: {} };
+  const fetchLike: FetchLike = async (url) => {
+    calls.push(url);
+    return new Response("unexpected", { status: 500 });
+  };
+  await withHarness(cache, fetchLike, async ({ handlers, ctx }) => {
+    await startSession(handlers, ctx);
+    assert.deepEqual(calls, []);
+  });
+});
+
+test("failed catalog reads back off before retrying", async () => {
+  const clock = { at: NOW };
+  let calls = 0;
+  const cache: CatalogCache = { version: 1, fetchedAt: 1, models: [discovered("cached-model")], euroPrices: {} };
+  const fetchLike: FetchLike = async () => {
+    calls += 1;
+    return new Response("unavailable", { status: 503 });
+  };
+  await withHarness(
+    cache,
+    fetchLike,
+    async ({ handlers, ctx, agentDir }) => {
+      await startSession(handlers, ctx);
+      await startSession(handlers, ctx);
+      assert.equal(calls, 1, "the failure back-off suppresses an immediate retry");
+      clock.at = NOW + 5 * 60 * 1000;
+      await startSession(handlers, ctx);
+      assert.equal(calls, 2, "the retry window eventually expires");
+      assert.equal(readCatalogCache(agentDir)?.fetchedAt, 1);
+    },
+    { clock },
+  );
+});
+
+test("OAuth login during a session triggers discovery without a restart", async () => {
+  const calls: string[] = [];
+  const cache: CatalogCache = { version: 1, fetchedAt: 1, models: [], euroPrices: {} };
+  const fetchLike: FetchLike = async (url) => {
+    calls.push(url);
+    if (url === MISTRAL_MODELS_URL) return Response.json({ data: [apiEntry("login-model")] });
+    return new Response("not found", { status: 404 });
+  };
+  await withHarness(
+    cache,
+    fetchLike,
+    async ({ runtime, handlers, ctx, agentDir }) => {
+      await startSession(handlers, ctx);
+      assert.deepEqual(calls, [], "signed-out startup does not discover");
+
+      await writeFile(join(agentDir, "auth.json"), JSON.stringify({ mistral: OAUTH }));
+      await runtime.refresh({ allowNetwork: false });
+      const signedInCtx = {
+        ...ctx,
+        model: runtime.getModels().find((model) => model.provider === MISTRAL_PROVIDER_ID),
+      } as ExtensionContext;
+      await endTurn(handlers, signedInCtx);
+      await runtime.refresh({ allowNetwork: false });
+
+      assert.equal(calls.filter((url) => url === MISTRAL_MODELS_URL).length, 1);
+      assert.ok(runtime.getModels().some((model) => model.id === "login-model"));
+    },
+    { credentials: {} },
+  );
+});
+
+test("a second expired refresh preserves every earlier discovery", async () => {
+  const clock = { at: NOW };
+  const entries = [apiEntry("old-model"), apiEntry("new-model")];
+  const cache: CatalogCache = { version: 1, fetchedAt: 1, models: [discovered("old-model")], euroPrices: {} };
+  const fetchLike: FetchLike = async (url) => {
+    if (url === MISTRAL_MODELS_URL) return Response.json({ data: entries });
+    return new Response("not found", { status: 404 });
+  };
+  await withHarness(
+    cache,
+    fetchLike,
+    async ({ runtime, handlers, ctx, agentDir }) => {
+      await startSession(handlers, ctx);
+      entries.push(apiEntry("third-model"));
+      clock.at = NOW + 25 * 60 * 60 * 1000;
+      await startSession(handlers, ctx);
+      await runtime.refresh({ allowNetwork: false });
+
+      const ids = runtime.getModels().map((model) => model.id);
+      assert.ok(ids.includes("old-model"));
+      assert.ok(ids.includes("new-model"));
+      assert.ok(ids.includes("third-model"));
+      assert.deepEqual(
+        new Set(readCatalogCache(agentDir)?.models.map((model) => model.id)),
+        new Set(["old-model", "new-model", "third-model"]),
+      );
+    },
+    { clock },
+  );
 });

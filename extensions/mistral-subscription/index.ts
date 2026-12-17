@@ -73,6 +73,8 @@ export default function mistralSubscriptionExtension(
   let discovered = cachedCatalog?.models ?? [];
   let euroPrices: Record<string, PriceSet> = cachedCatalog?.euroPrices ?? {};
   let catalogFetchedAt = cachedCatalog?.fetchedAt ?? 0;
+  let catalogRetryAt = 0;
+  const CATALOG_RETRY_MS = 5 * 60 * 1000;
   // IDs supplied by Pi before this extension appends its discoveries. Keeping
   // this separate from getAll() prevents our own models becoming "known" on
   // the next refresh and disappearing from the new catalog.
@@ -199,7 +201,7 @@ export default function mistralSubscriptionExtension(
   async function refreshCatalog(ctx: ExtensionContext) {
     try {
       if (process.env.PI_OFFLINE !== undefined) return;
-      if (isFetchFresh(catalogFetchedAt, now())) return;
+      if (isFetchFresh(catalogFetchedAt, now()) || now() < catalogRetryAt) return;
       const all = ctx.modelRegistry.getAll();
       const signedIn = all.find((model) => model.provider === MISTRAL_PROVIDER_ID && model.api === MISTRAL_API_ID);
       if (!signedIn || !ctx.modelRegistry.isUsingOAuth(signedIn)) return;
@@ -220,7 +222,11 @@ export default function mistralSubscriptionExtension(
         excludedIds: unavailableModelIds,
         now: now(),
       });
-      if (!catalog) return;
+      if (!catalog) {
+        catalogRetryAt = now() + CATALOG_RETRY_MS;
+        return;
+      }
+      catalogRetryAt = 0;
       const added = catalog.models
         .filter((model) => !knownIds.has(model.id) && !previousIds.has(model.id))
         .map((model) => model.id);
@@ -248,6 +254,7 @@ export default function mistralSubscriptionExtension(
   pi.on("model_select", async (event, ctx) => {
     warnIfDeprecated(event.model, ctx);
     rememberContext(ctx);
+    await refreshCatalog(ctx);
     if (!onSubscription(event.model, ctx)) {
       ctx.ui.setStatus(BUDGET_STATUS_KEY, undefined);
     }
@@ -256,6 +263,7 @@ export default function mistralSubscriptionExtension(
   // cache keeps it to one free read per TTL window.
   pi.on("turn_end", async (_event, ctx) => {
     rememberContext(ctx);
+    await refreshCatalog(ctx);
     await showBudgetStatus(ctx);
   });
 

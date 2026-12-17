@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { type ExtensionAPI, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext, ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 
 import mistralSubscriptionExtension from "../extensions/mistral-subscription/index.ts";
 import {
@@ -29,6 +29,7 @@ import {
   writeCatalogCache,
 } from "../src/mistral-catalog.ts";
 import { withDiscoveredModels } from "../src/mistral-overlay.ts";
+import { MISTRAL_PROVIDER_ID } from "../src/models.ts";
 
 const NOW = 1_797_535_200_000;
 const KEY = ["placeholder", "test", "key"].join("-");
@@ -742,4 +743,134 @@ test("a hidden ID in the cache cannot come back", async () => {
       assert.ok(ids.includes("mistral-5-nano"));
     },
   );
+});
+
+type FilteredCatalogHarness = {
+  dir: string;
+  runtime: ModelRuntime;
+  registry: ModelRegistry;
+  startSession: () => Promise<void>;
+};
+
+/** A real provider runtime with the same empty model overlay as the enabled-models filter. */
+async function withFilteredCatalogRuntime<T>(
+  fetchLike: FetchLike,
+  run: (harness: FilteredCatalogHarness) => Promise<T>,
+): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), "pi-mistral-filtered-catalog-"));
+  const previousOffline = process.env.PI_OFFLINE;
+  delete process.env.PI_OFFLINE;
+  try {
+    await writeFile(join(dir, "auth.json"), JSON.stringify({ mistral: oauth }));
+    const runtime = await ModelRuntime.create({
+      authPath: join(dir, "auth.json"),
+      modelsPath: join(dir, "models.json"),
+      catalogBaseUrl: "http://127.0.0.1:9",
+      refreshOnCreate: false,
+    });
+    const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => void | Promise<void>>();
+    const pending: Promise<void>[] = [];
+    const flush = async () => {
+      while (pending.length > 0) await Promise.all(pending.splice(0));
+    };
+    mistralSubscriptionExtension(
+      {
+        registerProvider: (id: string, config: Parameters<ModelRuntime["registerProvider"]>[1]) =>
+          runtime.registerProvider(id, config),
+        registerCommand: () => {},
+        on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => void | Promise<void>) => {
+          handlers.set(event, handler);
+        },
+      } as unknown as ExtensionAPI,
+      {
+        agentDir: dir,
+        fetch: fetchLike,
+        now: () => NOW,
+        schedule: (task) => {
+          const promise = Promise.resolve().then(task);
+          pending.push(promise);
+          void promise.catch(() => {});
+        },
+      },
+    );
+    runtime.registerProvider(MISTRAL_PROVIDER_ID, { models: [], refreshModels: async () => [] });
+
+    const registry = new ModelRegistry(runtime);
+    const provider = { provider: MISTRAL_PROVIDER_ID } as Model<Api>;
+    for (let attempt = 0; attempt < 50 && !registry.isUsingOAuth(provider); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await runtime.refresh({ allowNetwork: false });
+    assert.equal(registry.isUsingOAuth(provider), true, "OAuth survives an empty provider model list");
+    assert.deepEqual(
+      registry.getAll().filter((entry) => entry.provider === MISTRAL_PROVIDER_ID),
+      [],
+      "the filter hides every built-in mistral model",
+    );
+
+    const ctx = {
+      hasUI: false,
+      model: undefined,
+      modelRegistry: registry,
+      ui: { notify: () => {}, setStatus: () => {} },
+    } as unknown as ExtensionContext;
+    const startSession = async () => {
+      const handler = handlers.get("session_start");
+      assert.ok(handler);
+      await handler({ type: "session_start", reason: "startup" }, ctx);
+      await flush();
+      // Provider re-registration schedules a refresh; settle it before reading
+      // the composed catalog, as Pi does after the event handlers finish.
+      await runtime.refresh({ allowNetwork: false });
+    };
+    return await run({ dir, runtime, registry, startSession });
+  } finally {
+    if (previousOffline === undefined) delete process.env.PI_OFFLINE;
+    else process.env.PI_OFFLINE = previousOffline;
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+const discoveryRoutes = {
+  [MISTRAL_MODELS_URL]: JSON.stringify(catalogPayload),
+  [MISTRAL_DOCS_PRICING_URL]: pricingIndexMarkdown,
+  [MISTRAL_DOCS_MODEL_URL("mistral-5-nano")]: nanoPage,
+};
+
+test("session_start discovers and caches models when filtering hides every mistral model", async () => {
+  const fetchLike = stubFetch(discoveryRoutes);
+  await withFilteredCatalogRuntime(fetchLike, async ({ dir, startSession }) => {
+    await startSession();
+
+    assert.ok(fetchLike.calls.includes(MISTRAL_MODELS_URL), "the OAuth catalog read still runs");
+    const cache = readCatalogCache(dir);
+    assert.deepEqual(
+      cache?.models.map((entry) => entry.id),
+      ["mistral-5-nano"],
+    );
+    assert.equal(cache?.fetchedAt, NOW);
+  });
+});
+
+test("discovery uses Pi's built-in catalog, not the filtered modifyModels input", async () => {
+  const fetchLike = stubFetch(discoveryRoutes);
+  await withFilteredCatalogRuntime(fetchLike, async ({ dir, runtime, startSession }) => {
+    await startSession();
+
+    assert.deepEqual(
+      readCatalogCache(dir)?.models.map((entry) => entry.id),
+      ["mistral-5-nano"],
+      "mistral-small-latest is known to Pi even though the filter hid it",
+    );
+    assert.deepEqual(
+      runtime.getModels(MISTRAL_PROVIDER_ID).map((entry) => entry.id),
+      ["mistral-5-nano"],
+      "modifyModels appends only the delta after the empty extension overlay",
+    );
+    assert.equal(
+      fetchLike.calls.some((url) => url.includes("mistral-small-latest")),
+      false,
+      "a built-in model hidden by the filter costs no docs request",
+    );
+  });
 });

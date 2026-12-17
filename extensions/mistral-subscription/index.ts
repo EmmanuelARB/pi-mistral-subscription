@@ -1,4 +1,5 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   type BudgetLevel,
@@ -88,10 +89,6 @@ export default function mistralSubscriptionExtension(
   let catalogRetryAt = 0;
   let catalogInFlight: Promise<void> | null = null;
   const CATALOG_RETRY_MS = 5 * 60 * 1000;
-  // IDs supplied by Pi before this extension appends its discoveries. Keeping
-  // this separate from getAll() prevents our own models becoming "known" on
-  // the next refresh and disappearing from the new catalog.
-  let piCatalogIds = new Set<string>();
   // Keep the registry, not an event-derived boolean: its auth snapshot changes
   // on login/logout even when the selected model stays the same. The gate runs
   // at payload time and also rejects an explicit key that differs from the
@@ -116,10 +113,7 @@ export default function mistralSubscriptionExtension(
     streamSimple,
     oauth: {
       ...mistralOAuth,
-      modifyModels: (models: Model<Api>[]) => {
-        piCatalogIds = new Set(models.map((model) => model.id));
-        return withDiscoveredModels(models, discovered);
-      },
+      modifyModels: (models: Model<Api>[]) => withDiscoveredModels(models, discovered),
     },
   });
 
@@ -253,20 +247,15 @@ export default function mistralSubscriptionExtension(
     try {
       if (process.env.PI_OFFLINE !== undefined) return;
       if (isFetchFresh(catalogFetchedAt, now()) || now() < catalogRetryAt) return;
-      const all = ctx.modelRegistry.getAll();
-      const signedIn = all.find((model) => model.provider === MISTRAL_PROVIDER_ID && model.api === MISTRAL_API_ID);
-      if (!signedIn || !ctx.modelRegistry.isUsingOAuth(signedIn)) return;
+      // Auth is provider-scoped, so another extension can filter every model out
+      // without hiding an existing OAuth sign-in. Only the provider id is read.
+      const provider = { provider: MISTRAL_PROVIDER_ID } as Model<Api>;
+      if (!ctx.modelRegistry.isUsingOAuth(provider)) return;
       const apiKey = await ctx.modelRegistry.getApiKeyForProvider(MISTRAL_PROVIDER_ID);
       if (!apiKey) return;
-      const knownIds = new Set(piCatalogIds);
-      if (knownIds.size === 0) {
-        // A context that has not composed OAuth models yet can still provide a
-        // useful fallback; exclude our own additions from that fallback.
-        const discoveredIds = new Set(discovered.map((model) => model.id));
-        for (const model of all) {
-          if (model.provider === MISTRAL_PROVIDER_ID && !discoveredIds.has(model.id)) knownIds.add(model.id);
-        }
-      }
+      // modifyModels receives the already-filtered list. Compare against Pi's
+      // built-in catalog instead, so filtering cannot make known models look new.
+      const knownIds = new Set(getBuiltinModels(MISTRAL_PROVIDER_ID).map((model) => model.id));
       const previousIds = new Set(discovered.map((model) => model.id));
       const catalog = await fetchMistralCatalog(fetchLike, apiKey, {
         knownIds,

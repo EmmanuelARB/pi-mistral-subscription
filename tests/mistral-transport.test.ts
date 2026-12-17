@@ -9,6 +9,7 @@ import { type Model, normalizeContext, type SimpleStreamOptions } from "@earendi
 import type { ExtensionAPI, ExtensionContext, ProviderConfig } from "@earendil-works/pi-coding-agent";
 
 import mistralSubscriptionExtension from "../extensions/mistral-subscription/index.ts";
+import { writeCatalogCache } from "../src/mistral-catalog.ts";
 import { mistralTransport } from "../src/mistral-transport.ts";
 import { MISTRAL_PROVIDER_ID, MISTRAL_SUBSCRIPTION_PROVIDER_ID, MODELS } from "../src/models.ts";
 
@@ -80,6 +81,9 @@ function registerExtension(): {
   const flush = async () => {
     while (pending.length > 0) await Promise.all(pending.splice(0));
   };
+  // Transport tests assert that extension events stay offline; discovery has
+  // its own hermetic catalog suites.
+  writeCatalogCache(TEST_AGENT_DIR, { version: 1, fetchedAt: Date.now(), models: [], euroPrices: {} });
   mistralSubscriptionExtension(
     {
       registerProvider: (id: string, config: ProviderConfig) => registrations.set(id, config),

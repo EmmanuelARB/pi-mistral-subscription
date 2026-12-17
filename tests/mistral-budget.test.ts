@@ -14,6 +14,7 @@ import {
   formatBudgetSummary,
   vibeBudgetLevel,
 } from "../src/mistral-budget.ts";
+import { writeCatalogCache } from "../src/mistral-catalog.ts";
 import { MISTRAL_PROVIDER_ID } from "../src/models.ts";
 
 let TEST_AGENT_DIR = "";
@@ -183,6 +184,16 @@ function loadExtension(
     fetchCount: { count: 0 },
     flush,
   };
+  // Keep these budget tests isolated from catalog discovery now that OAuth
+  // detection no longer depends on visible models. Their clock often starts at
+  // zero, while a fresh cache requires a positive fetchedAt no later than now.
+  clock.at = Math.max(1, clock.at);
+  writeCatalogCache(TEST_AGENT_DIR, {
+    version: 1,
+    fetchedAt: clock.at,
+    models: [],
+    euroPrices: {},
+  });
   mistralSubscriptionExtension(
     {
       registerProvider: (id: string, config: ProviderConfig) => captured.registrations.set(id, config),
@@ -302,7 +313,7 @@ test("exhaustion is reported after an earlier low-budget warning", async () => {
   assert.equal(captured.notifications.length, 1);
   assert.equal(captured.notifications[0]?.type, "warning");
 
-  clock.at = 10 * 60 * 1000;
+  clock.at += 10 * 60 * 1000;
   budget.vibe_budget.usage_percentage = 100;
   await captured.handlers.get("turn_end")?.({}, ctx);
   assert.equal(captured.notifications.length, 2);
@@ -333,7 +344,7 @@ test("turn_end refreshes at most once per cache window", async () => {
   const ctx = fakeContext(captured);
   await captured.handlers.get("session_start")?.({ reason: "new" }, ctx);
   await captured.handlers.get("turn_end")?.({}, ctx);
-  clock.at = 10 * 60 * 1000;
+  clock.at += 10 * 60 * 1000;
   await captured.handlers.get("turn_end")?.({}, ctx);
   assert.equal(captured.fetchCount.count, 4, "one refresh per cache window");
 });
@@ -346,11 +357,11 @@ test("failed budget reads back off between turns", async () => {
   assert.equal(captured.fetchCount.count, 2);
 
   await captured.handlers.get("turn_end")?.({}, ctx);
-  clock.at = 30_000;
+  clock.at += 30_000;
   await captured.handlers.get("turn_end")?.({}, ctx);
   assert.equal(captured.fetchCount.count, 2, "failures are not retried every turn");
 
-  clock.at = 60_000;
+  clock.at += 30_000;
   await captured.handlers.get("turn_end")?.({}, ctx);
   assert.equal(captured.fetchCount.count, 4, "the retry window eventually expires");
 });

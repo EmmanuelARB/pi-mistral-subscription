@@ -3,6 +3,7 @@ import type {
   AssistantMessageEventStream,
   Model,
   SimpleStreamOptions,
+  StreamOptions,
   TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
@@ -33,6 +34,11 @@ type NativeStreamSimple = (
   context: TranscriptContext,
   options?: SimpleStreamOptions,
 ) => AssistantMessageEventStream;
+type NativeStream = (
+  model: Model<Api>,
+  context: TranscriptContext,
+  options?: StreamOptions,
+) => AssistantMessageEventStream;
 
 function getNativeStreamSimple(): NativeStreamSimple {
   const nativeMistral = builtinProviders().find((provider) => provider.id === "mistral");
@@ -43,13 +49,21 @@ function getNativeStreamSimple(): NativeStreamSimple {
   return nativeMistral.streamSimple.bind(nativeMistral);
 }
 
-/** Whether a request should carry the plan-attribution metadata. */
-export type AttributionGate = (
-  model: Model<Api>,
-  options: SimpleStreamOptions | undefined,
-) => boolean | Promise<boolean>;
+function getNativeStream(): NativeStream {
+  const nativeMistral = builtinProviders().find((provider) => provider.id === "mistral");
+  if (!nativeMistral) {
+    throw new Error("Pi has no built-in mistral provider to stream through.");
+  }
+  return nativeMistral.stream.bind(nativeMistral);
+}
 
-function withAttributionMetadata(options: SimpleStreamOptions | undefined, gate: AttributionGate): SimpleStreamOptions {
+/** Whether a request should carry the plan-attribution metadata. */
+export type AttributionGate = (model: Model<Api>, options: StreamOptions | undefined) => boolean | Promise<boolean>;
+
+function withAttributionMetadata<TOptions extends StreamOptions>(
+  options: TOptions | undefined,
+  gate: AttributionGate,
+): TOptions {
   const onPayload = options?.onPayload;
   return {
     ...options,
@@ -63,7 +77,11 @@ function withAttributionMetadata(options: SimpleStreamOptions | undefined, gate:
       if (!isRecord(base) || !(await gate(model, options))) return base;
       return { ...base, metadata: { ...(isRecord(base.metadata) ? base.metadata : {}), ...ATTRIBUTION_METADATA } };
     },
-  };
+  } as TOptions;
+}
+
+function isRawMistralRequest(options: SimpleStreamOptions | undefined): boolean {
+  return options !== undefined && ("reasoningEffort" in options || "promptMode" in options);
 }
 
 /**
@@ -73,8 +91,13 @@ function withAttributionMetadata(options: SimpleStreamOptions | undefined, gate:
  * implementation; this never reimplements or proxies them. While the gate
  * rejects the request, its payload goes out exactly as Pi ships it.
  */
-export function mistralTransport(gate: AttributionGate, loadNative: () => NativeStreamSimple = getNativeStreamSimple) {
+export function mistralTransport(
+  gate: AttributionGate,
+  loadNative: () => NativeStreamSimple = getNativeStreamSimple,
+  loadRawNative: () => NativeStream = getNativeStream,
+) {
   let nativeStream: NativeStreamSimple | undefined;
+  let nativeRawStream: NativeStream | undefined;
   return (
     model: Model<Api>,
     context: TranscriptContext,
@@ -82,6 +105,10 @@ export function mistralTransport(gate: AttributionGate, loadNative: () => Native
   ): AssistantMessageEventStream => {
     // Resolve on first use so a missing native provider does not prevent the
     // extension's OAuth and model-overlay registrations from loading.
+    if (isRawMistralRequest(options)) {
+      nativeRawStream ??= loadRawNative();
+      return nativeRawStream(model, context, withAttributionMetadata(options, gate));
+    }
     nativeStream ??= loadNative();
     return nativeStream(model, context, withAttributionMetadata(options, gate));
   };

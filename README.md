@@ -85,6 +85,8 @@ Mistral decides per request which budget a completion draws from: only requests 
 
 So while you are signed in, this package routes every `mistral` request through Pi's native streaming with Vibe's metadata (`call_type: "main_call"`, `call_source: "vibe_code"`, `host_kind: "local"`) added. The transport itself is untouched Pi code; without a sign-in, or with `--api-key`, requests go out exactly as Pi ships them and bill as ordinary API usage.
 
+Pi's extension API exposes this override as `streamSimple` and routes both stream forms through it. Raw Mistral `reasoningEffort` and `promptMode` options are detected and delegated to the native raw `stream` implementation. Other SDK callers should prefer the provider-neutral `streamSimple` options rather than relying on raw adapter-specific fields.
+
 Pi shows the API-equivalent price of what you use. That figure is not a bill: Pi models cost in US dollars, so a discovered model carries Mistral's published USD rate, while `/mistral-subscription-status` also prints the euro rate and the plan budget stays in the currency Mistral bills it in.
 
 ## Model reference

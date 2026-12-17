@@ -186,6 +186,28 @@ test("an undefined payload-hook result preserves the original payload", async ()
   assert.deepEqual(payload.metadata, ATTRIBUTION_METADATA);
 });
 
+test("raw Mistral reasoning options use the native raw stream", async () => {
+  const streamSimple = mistralTransport(() => false);
+  const payload = await requestPayload(streamSimple, MISTRAL_PROVIDER_ID, {
+    reasoningEffort: "low",
+    promptMode: "reasoning",
+  } as unknown as SimpleStreamOptions);
+  assert.equal(payload.reasoning_effort, "low");
+  assert.equal(payload.prompt_mode, "reasoning");
+  assert.equal(payload.metadata, undefined);
+});
+
+test("raw stream attribution preserves the raw reasoning options", async () => {
+  const streamSimple = mistralTransport(() => true);
+  const payload = await requestPayload(streamSimple, MISTRAL_PROVIDER_ID, {
+    reasoningEffort: "low",
+    promptMode: "reasoning",
+  } as unknown as SimpleStreamOptions);
+  assert.equal(payload.reasoning_effort, "low");
+  assert.equal(payload.prompt_mode, "reasoning");
+  assert.deepEqual(payload.metadata, ATTRIBUTION_METADATA);
+});
+
 test("the extension rechecks sign-in for every request", async () => {
   const { registrations, handlers } = registerExtension();
   const sessionStart = handlers.get("session_start");

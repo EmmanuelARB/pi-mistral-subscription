@@ -78,10 +78,14 @@ function registerExtension(): {
   return { registrations, handlers };
 }
 
-function fakeContext(signedIn: boolean): ExtensionContext {
+function fakeContext(signedIn: boolean | (() => boolean), provider = MISTRAL_PROVIDER_ID): ExtensionContext {
+  const isSignedIn = typeof signedIn === "function" ? signedIn : () => signedIn;
   return {
-    model: { provider: MISTRAL_PROVIDER_ID, id: "mistral-medium-3.5" },
-    modelRegistry: { isUsingOAuth: () => signedIn },
+    model: { provider, id: "mistral-medium-3.5" },
+    modelRegistry: {
+      isUsingOAuth: isSignedIn,
+      getApiKeyForProvider: async () => "placeholder-test-key",
+    },
     ui: { notify: () => {} },
   } as unknown as ExtensionContext;
 }
@@ -115,34 +119,54 @@ test("Pi's own payload hook runs first and its replacement keeps the metadata", 
   assert.deepEqual(payload.metadata, { session_id: "kept", ...ATTRIBUTION_METADATA });
 });
 
-test("the extension gates the metadata on the active sign-in", async () => {
+test("the extension rechecks sign-in for every request", async () => {
   const { registrations, handlers } = registerExtension();
   const sessionStart = handlers.get("session_start");
   assert.ok(sessionStart, "session_start is handled");
   const mistral = registrations.get(MISTRAL_PROVIDER_ID)?.streamSimple;
   assert.ok(mistral, "the built-in provider streams through the extension transport");
+  let signedIn = true;
+  const context = fakeContext(() => signedIn);
 
-  await sessionStart({}, fakeContext(true));
-  assert.deepEqual(
-    (await requestPayload(mistral, MISTRAL_PROVIDER_ID)).metadata,
-    ATTRIBUTION_METADATA,
-    "signed-in requests carry the metadata",
-  );
+  await sessionStart({}, context);
+  assert.deepEqual((await requestPayload(mistral, MISTRAL_PROVIDER_ID)).metadata, ATTRIBUTION_METADATA);
 
-  await sessionStart({}, fakeContext(false));
+  signedIn = false;
   assert.equal(
     (await requestPayload(mistral, MISTRAL_PROVIDER_ID)).metadata,
     undefined,
-    "API-key requests stay exactly as Pi ships them",
+    "logout needs no model_select event",
+  );
+
+  signedIn = true;
+  assert.deepEqual(
+    (await requestPayload(mistral, MISTRAL_PROVIDER_ID)).metadata,
+    ATTRIBUTION_METADATA,
+    "login needs no model_select event either",
   );
 });
 
-test("the deprecated provider is always signed in", async () => {
+test("an explicit API-key override is not attributed", async () => {
   const { registrations, handlers } = registerExtension();
-  await handlers.get("session_start")?.({}, fakeContext(false));
+  await handlers.get("session_start")?.({}, fakeContext(true));
+  const mistral = registrations.get(MISTRAL_PROVIDER_ID)?.streamSimple;
+  assert.ok(mistral);
+  const payload = await requestPayload(mistral, MISTRAL_PROVIDER_ID, { apiKey: "different-test-key" });
+  assert.equal(payload.metadata, undefined);
+});
+
+test("the deprecated provider follows its own sign-in state", async () => {
+  const { registrations, handlers } = registerExtension();
+  const sessionStart = handlers.get("session_start");
   const deprecated = registrations.get(MISTRAL_SUBSCRIPTION_PROVIDER_ID)?.streamSimple;
+  assert.ok(sessionStart);
   assert.ok(deprecated, "the deprecated provider streams through the extension transport");
+
+  await sessionStart({}, fakeContext(true, MISTRAL_SUBSCRIPTION_PROVIDER_ID));
   assert.deepEqual((await requestPayload(deprecated, MISTRAL_SUBSCRIPTION_PROVIDER_ID)).metadata, ATTRIBUTION_METADATA);
+
+  await sessionStart({}, fakeContext(false, MISTRAL_SUBSCRIPTION_PROVIDER_ID));
+  assert.equal((await requestPayload(deprecated, MISTRAL_SUBSCRIPTION_PROVIDER_ID)).metadata, undefined);
 });
 
 test("both registrations declare the api their transport replaces", () => {

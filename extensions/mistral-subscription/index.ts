@@ -38,13 +38,14 @@ function warnIfDeprecated(model: ExtensionContext["model"], ctx: ExtensionContex
 }
 
 function usesSignIn(model: ExtensionContext["model"], ctx: ExtensionContext): model is NonNullable<typeof model> {
-  return model?.provider === MISTRAL_PROVIDER_ID && ctx.modelRegistry.isUsingOAuth(model);
+  return (
+    (model?.provider === MISTRAL_PROVIDER_ID || model?.provider === MISTRAL_SUBSCRIPTION_PROVIDER_ID) &&
+    ctx.modelRegistry.isUsingOAuth(model)
+  );
 }
 
-// Both providers bill the plan while a sign-in is active; the deprecated one has
-// no API-key path, so it always counts as signed in.
 function onSubscription(model: ExtensionContext["model"], ctx: ExtensionContext): boolean {
-  return model?.provider === MISTRAL_SUBSCRIPTION_PROVIDER_ID || usesSignIn(model, ctx);
+  return usesSignIn(model, ctx);
 }
 
 export type MistralSubscriptionDependencies = {
@@ -71,11 +72,24 @@ export default function mistralSubscriptionExtension(
   let discovered = cachedCatalog?.models ?? [];
   let euroPrices: Record<string, PriceSet> = cachedCatalog?.euroPrices ?? {};
   let catalogFetchedAt = cachedCatalog?.fetchedAt ?? 0;
-  // The transport gate mirrors onSubscription from the events that see the
-  // active model: only requests on the plan carry the plan-attribution metadata,
-  // so plain API-key use of `mistral` stays exactly as Pi ships it. The stream
-  // itself stays Pi's native implementation.
-  const streamSimple = mistralTransport((model) => model.provider === MISTRAL_SUBSCRIPTION_PROVIDER_ID || signInActive);
+  // Keep the registry, not an event-derived boolean: its auth snapshot changes
+  // on login/logout even when the selected model stays the same. The gate runs
+  // at payload time and also rejects an explicit key that differs from the
+  // current OAuth key, so request-level API-key overrides stay unattributed.
+  let modelRegistry: ExtensionContext["modelRegistry"] | undefined;
+  const streamSimple = mistralTransport(async (model, options) => {
+    const registry = modelRegistry;
+    if (
+      !registry ||
+      (model.provider !== MISTRAL_PROVIDER_ID && model.provider !== MISTRAL_SUBSCRIPTION_PROVIDER_ID) ||
+      !registry.isUsingOAuth(model)
+    ) {
+      return false;
+    }
+    const oauthKey = await registry.getApiKeyForProvider(model.provider);
+    if (!oauthKey) throw new Error("Mistral subscription credentials could not be resolved");
+    return options?.apiKey === undefined || options.apiKey === oauthKey;
+  });
 
   const providerRegistration = () => ({
     api: MISTRAL_API_ID,
@@ -106,12 +120,8 @@ export default function mistralSubscriptionExtension(
   const BUDGET_CACHE_TTL_MS = 10 * 60 * 1000;
   let budgetCache: { at: number; budget: MistralBudget } | null = null;
   let budgetNotified = false;
-  // Whether the active session's mistral requests run on the subscription
-  // sign-in; refreshed from the events that see the active model.
-  let signInActive = false;
-
-  function refreshSignInState(model: ExtensionContext["model"], ctx: ExtensionContext) {
-    signInActive = onSubscription(model, ctx);
+  function rememberContext(ctx: ExtensionContext) {
+    modelRegistry = ctx.modelRegistry;
   }
 
   function resetBudgetState() {
@@ -192,14 +202,14 @@ export default function mistralSubscriptionExtension(
 
   pi.on("session_start", async (_event, ctx) => {
     warnIfDeprecated(ctx.model, ctx);
-    refreshSignInState(ctx.model, ctx);
+    rememberContext(ctx);
     resetBudgetState();
     await refreshCatalog(ctx);
     await showBudgetStatus(ctx, { force: true });
   });
   pi.on("model_select", async (event, ctx) => {
     warnIfDeprecated(event.model, ctx);
-    refreshSignInState(event.model, ctx);
+    rememberContext(ctx);
     if (!onSubscription(event.model, ctx)) {
       ctx.ui.setStatus(BUDGET_STATUS_KEY, undefined);
     }
@@ -207,12 +217,14 @@ export default function mistralSubscriptionExtension(
   // Turn ends move the plan budget, so this is the natural refresh point. The
   // cache keeps it to one free read per TTL window.
   pi.on("turn_end", async (_event, ctx) => {
+    rememberContext(ctx);
     void showBudgetStatus(ctx);
   });
 
   pi.registerCommand("mistral-subscription-status", {
     description: "Show the Mistral subscription sign-in state and plan budget",
     handler: async (_args, ctx) => {
+      rememberContext(ctx);
       if (!onSubscription(ctx.model, ctx)) {
         ctx.ui.notify("No Mistral sign-in is active. Run /login and choose Mistral to use your plan.", "info");
         return;

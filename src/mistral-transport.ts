@@ -35,19 +35,24 @@ if (!nativeMistral) {
 // The native dispatcher is a lexical arrow, so the bind is typing only.
 const nativeMistralStreamSimple = nativeMistral.streamSimple.bind(nativeMistral);
 
-/** Whether a request for `model` should carry the plan-attribution metadata. */
-export type AttributionGate = (model: Model<Api>) => boolean;
+/** Whether a request should carry the plan-attribution metadata. */
+export type AttributionGate = (
+  model: Model<Api>,
+  options: SimpleStreamOptions | undefined,
+) => boolean | Promise<boolean>;
 
-function withAttributionMetadata(options: SimpleStreamOptions | undefined): SimpleStreamOptions {
+function withAttributionMetadata(options: SimpleStreamOptions | undefined, gate: AttributionGate): SimpleStreamOptions {
   const onPayload = options?.onPayload;
   return {
     ...options,
     onPayload: async (payload: unknown, model: Model<Api>) => {
       // Pi's own request-inspection hook runs first, so its replacement is
-      // what the attribution metadata is added to.
+      // what the attribution metadata is added to. Evaluating the gate here,
+      // rather than when the stream is created, also means request auth has
+      // already been resolved by Pi.
       const next = await onPayload?.(payload, model);
       const base = next ?? payload;
-      if (!isRecord(base)) return base;
+      if (!isRecord(base) || !(await gate(model, options))) return base;
       return { ...base, metadata: { ...(isRecord(base.metadata) ? base.metadata : {}), ...ATTRIBUTION_METADATA } };
     },
   };
@@ -55,12 +60,12 @@ function withAttributionMetadata(options: SimpleStreamOptions | undefined): Simp
 
 /**
  * Pi's native mistral-conversations streaming, with Mistral's plan-attribution
- * metadata added when `gate` admits the model. Request conversion, SSE parsing,
+ * metadata added when `gate` admits the request. Request conversion, SSE parsing,
  * tool handling, usage accounting and cancellation all stay in Pi's
  * implementation; this never reimplements or proxies them. While the gate
- * rejects the model, requests go out exactly as Pi ships them.
+ * rejects the request, its payload goes out exactly as Pi ships it.
  */
 export function mistralTransport(gate: AttributionGate) {
   return (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream =>
-    nativeMistralStreamSimple(model, context, gate(model) ? withAttributionMetadata(options) : options);
+    nativeMistralStreamSimple(model, context, withAttributionMetadata(options, gate));
 }

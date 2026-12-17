@@ -156,9 +156,24 @@ type Captured = {
   statuses: Map<string, string | undefined>;
   notifications: Array<{ message: string; type?: string }>;
   fetchCount: { count: number };
+  flush: () => Promise<void>;
 };
 
-function loadExtension(budget: unknown, subscription: unknown, clock: { at: number }): Captured {
+type LoadOptions = {
+  autoFlush?: boolean;
+  fetch?: FetchLike;
+};
+
+function loadExtension(
+  budget: unknown,
+  subscription: unknown,
+  clock: { at: number },
+  options: LoadOptions = {},
+): Captured {
+  const pending: Promise<void>[] = [];
+  const flush = async () => {
+    while (pending.length > 0) await Promise.all(pending.splice(0));
+  };
   const captured: Captured = {
     registrations: new Map(),
     handlers: new Map(),
@@ -166,10 +181,7 @@ function loadExtension(budget: unknown, subscription: unknown, clock: { at: numb
     statuses: new Map(),
     notifications: [],
     fetchCount: { count: 0 },
-  };
-  const pending: Promise<void>[] = [];
-  const flush = async () => {
-    while (pending.length > 0) await Promise.all(pending.splice(0));
+    flush,
   };
   mistralSubscriptionExtension(
     {
@@ -179,14 +191,14 @@ function loadExtension(budget: unknown, subscription: unknown, clock: { at: numb
       on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void>) =>
         captured.handlers.set(event, async (event, ctx) => {
           await handler(event, ctx);
-          await flush();
+          if (options.autoFlush ?? true) await flush();
         }),
       getThinkingLevel: () => "high",
       setModel: async () => {},
       setThinkingLevel: () => {},
     } as unknown as ExtensionAPI,
     {
-      fetch: budgetFetch(budget, subscription, captured.fetchCount),
+      fetch: options.fetch ?? budgetFetch(budget, subscription, captured.fetchCount),
       now: () => clock.at,
       agentDir: TEST_AGENT_DIR,
       schedule: (task) => {
@@ -358,4 +370,74 @@ test("the status command explains a missing sign-in", async () => {
   await captured.commands.get("mistral-subscription-status")?.handler("", fakeContext(captured, "another-provider"));
   assert.equal(captured.fetchCount.count, 0);
   assert.match(captured.notifications[0]?.message ?? "", /No Mistral sign-in is active/);
+});
+
+test("concurrent events share one in-flight budget read", async () => {
+  const clock = { at: 0 };
+  const resolvers: (() => void)[] = [];
+  let captured!: Captured;
+  const fetchLike: FetchLike = (url) => {
+    captured.fetchCount.count += 1;
+    const payload = url.endsWith("/budget") ? BUDGET_PAYLOAD : SUBSCRIPTION_PAYLOAD;
+    return new Promise<Response>((resolve) => {
+      resolvers.push(() => resolve(jsonResponse(payload)));
+    });
+  };
+  captured = loadExtension(BUDGET_PAYLOAD, SUBSCRIPTION_PAYLOAD, clock, { autoFlush: false, fetch: fetchLike });
+  const ctx = fakeContext(captured);
+  const sessionStart = captured.handlers.get("session_start");
+  const modelSelect = captured.handlers.get("model_select");
+  const turnEnd = captured.handlers.get("turn_end");
+  assert.ok(sessionStart);
+  assert.ok(modelSelect);
+  assert.ok(turnEnd);
+
+  await Promise.all([sessionStart({}, ctx), modelSelect({ model: ctx.model }, ctx), turnEnd({}, ctx)]);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const requestCount = resolvers.length;
+  for (const release of resolvers) release();
+  await captured.flush();
+  assert.equal(requestCount, 2, "only one budget and one subscription read are shared");
+});
+
+test("logout invalidates in-flight reads and cached account state", async () => {
+  const clock = { at: 0 };
+  let currentBudget = BUDGET_PAYLOAD;
+  const resolvers: (() => void)[] = [];
+  let captured!: Captured;
+  const fetchLike: FetchLike = (url) => {
+    captured.fetchCount.count += 1;
+    const payload = url.endsWith("/budget") ? currentBudget : SUBSCRIPTION_PAYLOAD;
+    return new Promise<Response>((resolve) => {
+      resolvers.push(() => resolve(jsonResponse(payload)));
+    });
+  };
+  captured = loadExtension(BUDGET_PAYLOAD, SUBSCRIPTION_PAYLOAD, clock, { autoFlush: false, fetch: fetchLike });
+  let signedIn = true;
+  const ctx = fakeContext(captured, MISTRAL_PROVIDER_ID, () => signedIn);
+  const sessionStart = captured.handlers.get("session_start");
+  const modelSelect = captured.handlers.get("model_select");
+  const turnEnd = captured.handlers.get("turn_end");
+  assert.ok(sessionStart);
+  assert.ok(modelSelect);
+  assert.ok(turnEnd);
+
+  await sessionStart({}, ctx);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  signedIn = false;
+  await modelSelect({ model: ctx.model }, ctx);
+  currentBudget = {
+    ...BUDGET_PAYLOAD,
+    vibe_budget: { ...BUDGET_PAYLOAD.vibe_budget, usage_percentage: 50 },
+  };
+  signedIn = true;
+  await turnEnd({}, ctx);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const requestCount = resolvers.length;
+  for (const release of resolvers) release();
+  await captured.flush();
+
+  assert.equal(requestCount, 4, "the new account starts a fresh read after logout");
+  assert.equal(captured.statuses.get("mistral-budget"), "Mistral plan: €128 of €255 left · resets 1 Dec");
+  assert.equal(captured.notifications.length, 0, "the stale account warning is not emitted");
 });

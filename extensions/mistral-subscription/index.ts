@@ -144,31 +144,53 @@ export default function mistralSubscriptionExtension(
   const BUDGET_RETRY_MS = 60 * 1000;
   let budgetCache: { at: number; budget: MistralBudget } | null = null;
   let budgetRetryAt = 0;
+  let budgetInFlight: Promise<MistralBudget | null> | null = null;
+  let budgetGeneration = 0;
   let lastBudgetNotification: BudgetLevel | null = null;
   function rememberContext(ctx: ExtensionContext) {
     modelRegistry = ctx.modelRegistry;
   }
 
   function resetBudgetState() {
+    budgetGeneration += 1;
     budgetCache = null;
     budgetRetryAt = 0;
+    budgetInFlight = null;
     lastBudgetNotification = null;
   }
 
-  async function readBudget(ctx: ExtensionContext, { force = false } = {}): Promise<MistralBudget | null> {
+  function readBudget(ctx: ExtensionContext, { force = false } = {}): Promise<MistralBudget | null> {
     // Print and JSON modes have nowhere to show a status, and slash commands need UI anyway.
-    if (process.env.PI_OFFLINE !== undefined || !ctx.hasUI || !onSubscription(ctx.model, ctx)) return null;
+    if (process.env.PI_OFFLINE !== undefined || !ctx.hasUI || !onSubscription(ctx.model, ctx)) {
+      return Promise.resolve(null);
+    }
+    if (budgetInFlight) return budgetInFlight;
+    const generation = budgetGeneration;
+    const promise = readBudgetInternal(ctx, force, generation).finally(() => {
+      if (budgetInFlight === promise) budgetInFlight = null;
+    });
+    budgetInFlight = promise;
+    return promise;
+  }
+
+  async function readBudgetInternal(
+    ctx: ExtensionContext,
+    force: boolean,
+    generation: number,
+  ): Promise<MistralBudget | null> {
     if (!force && now() < budgetRetryAt) return null;
     if (!force && budgetCache && now() - budgetCache.at < BUDGET_CACHE_TTL_MS) return budgetCache.budget;
     // The deprecated provider stores its sign-in under its own id.
     const keyProvider =
       ctx.model?.provider === MISTRAL_SUBSCRIPTION_PROVIDER_ID ? MISTRAL_SUBSCRIPTION_PROVIDER_ID : MISTRAL_PROVIDER_ID;
     const apiKey = await ctx.modelRegistry.getApiKeyForProvider(keyProvider);
+    if (generation !== budgetGeneration) return null;
     if (!apiKey) {
       budgetRetryAt = now() + BUDGET_RETRY_MS;
       return null;
     }
     const budget = await fetchMistralBudget(fetchLike, apiKey);
+    if (generation !== budgetGeneration) return null;
     if (!budget) {
       budgetRetryAt = now() + BUDGET_RETRY_MS;
       return null;
@@ -180,10 +202,17 @@ export default function mistralSubscriptionExtension(
 
   async function showBudgetStatus(ctx: ExtensionContext, { force = false } = {}) {
     if (!onSubscription(ctx.model, ctx)) {
+      resetBudgetState();
       if (ctx.hasUI) ctx.ui.setStatus(BUDGET_STATUS_KEY, undefined);
       return;
     }
+    const generation = budgetGeneration;
     const budget = await readBudget(ctx, { force });
+    if (generation !== budgetGeneration) return;
+    if (!onSubscription(ctx.model, ctx)) {
+      if (ctx.hasUI) ctx.ui.setStatus(BUDGET_STATUS_KEY, undefined);
+      return;
+    }
     if (!budget) return;
     const line = formatBudgetLine(budget);
     // notify travels to Paseo as a timeline notification; setStatus stays in the Pi footer.
@@ -278,6 +307,7 @@ export default function mistralSubscriptionExtension(
     rememberContext(ctx);
     scheduleBackground(() => refreshCatalog(ctx));
     if (!onSubscription(event.model, ctx)) {
+      resetBudgetState();
       ctx.ui.setStatus(BUDGET_STATUS_KEY, undefined);
     } else {
       scheduleBackground(() => showBudgetStatus(ctx));
@@ -296,6 +326,7 @@ export default function mistralSubscriptionExtension(
     handler: async (_args, ctx) => {
       rememberContext(ctx);
       if (!onSubscription(ctx.model, ctx)) {
+        resetBudgetState();
         ctx.ui.notify("No Mistral sign-in is active. Run /login and choose Mistral to use your plan.", "info");
         return;
       }

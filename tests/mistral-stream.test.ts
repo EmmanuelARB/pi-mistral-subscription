@@ -137,7 +137,10 @@ test("extension delegates to Pi's native streaming implementation", async () => 
     const builtIn = registrations.get(MISTRAL_PROVIDER_ID);
     const deprecated = registrations.get(MISTRAL_SUBSCRIPTION_PROVIDER_ID);
     assert.ok(builtIn?.oauth);
-    assert.equal(builtIn.models, undefined, "the built-in provider keeps Pi's models");
+    assert.ok(
+      builtIn.models?.some((model) => model.id === "mistral-large-4"),
+      "the static overlay keeps Pi's models",
+    );
     assert.equal(builtIn.api, "mistral-conversations");
     assert.equal(typeof builtIn.streamSimple, "function", "streaming goes through the extension transport");
     assert.ok(deprecated);

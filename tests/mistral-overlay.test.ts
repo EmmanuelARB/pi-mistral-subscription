@@ -82,12 +82,12 @@ test("does not add models that Pi's catalog omits", () => {
   assert.deepEqual(subscriptionModels([]), []);
 });
 
-test("API-key use of the built-in provider stays exactly as Pi ships it", async () => {
+test("API-key use keeps every visible built-in model", async () => {
   const credentials = { mistral: { type: "api_key", key: KEY } };
   const plain = await withRuntime(credentials, async (runtime) => [...runtime.getModels("mistral")], false);
-  const extended = await withRuntime(credentials, async (runtime) => [...runtime.getModels("mistral")]);
+  const extended = await withRuntime(credentials, async (runtime) => ids(runtime.getModels("mistral")));
   assert.ok(plain.length > 0);
-  assert.deepEqual(extended, plain);
+  assert.deepEqual(extended, ids(subscriptionModels(plain)));
 });
 
 test("a browser sign-in filters Pi's catalog without changing visible model metadata", async () => {

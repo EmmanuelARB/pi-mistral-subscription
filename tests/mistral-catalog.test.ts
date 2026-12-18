@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import { type ExtensionAPI, type ExtensionContext, ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 
 import mistralSubscriptionExtension from "../extensions/mistral-subscription/index.ts";
@@ -28,7 +29,7 @@ import {
   thinkingLevelMap,
   writeCatalogCache,
 } from "../src/mistral-catalog.ts";
-import { withDiscoveredModels } from "../src/mistral-overlay.ts";
+import { subscriptionModels, withDiscoveredModels } from "../src/mistral-overlay.ts";
 import { MISTRAL_PROVIDER_ID } from "../src/models.ts";
 
 const NOW = 1_797_535_200_000;
@@ -712,6 +713,39 @@ const cacheWith = (models: DiscoveredModel[]): CatalogCache => ({
   euroPrices: {},
 });
 
+test("provider registration synchronously seeds built-ins and cached discoveries", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-mistral-early-catalog-"));
+  try {
+    writeCatalogCache(dir, cacheWith([discovered("mistral-5-nano")]));
+    let models: readonly { id: string }[] | undefined;
+    mistralSubscriptionExtension(
+      {
+        registerProvider: (id: string, config: Parameters<ModelRuntime["registerProvider"]>[1]) => {
+          if (id === MISTRAL_PROVIDER_ID) models = config.models;
+        },
+        registerCommand: () => {},
+        on: () => {},
+      } as unknown as ExtensionAPI,
+      {
+        agentDir: dir,
+        fetch: async () => {
+          throw new Error("unexpected network request");
+        },
+      },
+    );
+
+    assert.ok(models);
+    const builtInIds = subscriptionModels(getBuiltinModels(MISTRAL_PROVIDER_ID)).map((model) => model.id);
+    assert.deepEqual(
+      models.map((model) => model.id),
+      [...builtInIds, "mistral-5-nano"],
+      "the synchronous overlay replaces Pi's list, so it must contain the whole visible base plus discoveries",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("a signed-in session sees the cached models the API served", async () => {
   await withRuntime({ mistral: oauth }, cacheWith([discovered("mistral-5-nano")]), async (runtime) => {
     const ids = runtime.getModels("mistral").map((entry) => entry.id);
@@ -720,17 +754,17 @@ test("a signed-in session sees the cached models the API served", async () => {
   });
 });
 
-test("API-key use of the built-in provider stays exactly as Pi ships it", async () => {
+test("API-key use includes cached discoveries in the static overlay", async () => {
   const credentials = { mistral: { type: "api_key", key: KEY } };
-  const plain = await withRuntime(credentials, null, async (runtime) =>
+  const withoutCache = await withRuntime(credentials, null, async (runtime) =>
     runtime.getModels("mistral").map((entry) => entry.id),
   );
   const withCache = await withRuntime(credentials, cacheWith([discovered("mistral-5-nano")]), async (runtime) =>
     runtime.getModels("mistral").map((entry) => entry.id),
   );
 
-  assert.ok(plain.length > 0);
-  assert.deepEqual(withCache, plain, "an API key never gains discovered models");
+  assert.ok(withoutCache.length > 0);
+  assert.deepEqual(withCache, [...withoutCache, "mistral-5-nano"]);
 });
 
 test("a hidden ID in the cache cannot come back", async () => {

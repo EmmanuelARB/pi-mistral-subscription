@@ -20,7 +20,7 @@ import {
   writeCatalogCache,
 } from "../../src/mistral-catalog.ts";
 import { mistralOAuth } from "../../src/mistral-oauth.ts";
-import { unavailableModelIds, withDiscoveredModels } from "../../src/mistral-overlay.ts";
+import { subscriptionModels, unavailableModelIds, withDiscoveredModels } from "../../src/mistral-overlay.ts";
 import { mistralTransport } from "../../src/mistral-transport.ts";
 import {
   MISTRAL_API_ID,
@@ -79,9 +79,8 @@ export default function mistralSubscriptionExtension(
       backgroundTasks.add(promise);
     });
   // Models Mistral serves beyond Pi's catalog, from the last successful read.
-  // Only a browser sign-in reaches them: `oauth.modifyModels` is the hook Pi
-  // runs with a stored OAuth credential, so API-key use of `mistral` keeps
-  // exactly the catalog Pi ships, and nothing here is fetched for it.
+  // Seed them synchronously for early catalog clients; only a browser sign-in
+  // refreshes them, so API-key use never fetches the catalog.
   const cachedCatalog = readCatalogCache(agentDir);
   let discovered = cachedCatalog?.models ?? [];
   let euroPrices: Record<string, PriceSet> = cachedCatalog?.euroPrices ?? {};
@@ -111,6 +110,7 @@ export default function mistralSubscriptionExtension(
   const providerRegistration = () => ({
     api: MISTRAL_API_ID,
     streamSimple,
+    models: [...subscriptionModels(getBuiltinModels(MISTRAL_PROVIDER_ID)), ...discovered],
     oauth: {
       ...mistralOAuth,
       modifyModels: (models: Model<Api>[]) => withDiscoveredModels(models, discovered),
@@ -229,10 +229,10 @@ export default function mistralSubscriptionExtension(
   }
 
   /**
-   * Adds the models Mistral serves beyond Pi's catalog. Pi's own catalog stays
-   * the source for everything it lists, and only the sign-in is extended: an
-   * API-key setup never reaches this path, and `PI_OFFLINE` keeps it local.
-   * A catalog problem never interrupts a session.
+   * Refreshes the models Mistral serves beyond Pi's catalog. Pi's own catalog
+   * stays the source for everything it lists. Only a browser sign-in reaches
+   * this network path, and `PI_OFFLINE` keeps it local. A catalog problem never
+   * interrupts a session.
    */
   function refreshCatalog(ctx: ExtensionContext): Promise<void> {
     if (catalogInFlight) return catalogInFlight;
